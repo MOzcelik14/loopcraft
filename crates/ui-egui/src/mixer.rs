@@ -425,11 +425,13 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         focus::slider(node, pos, Some(db_reading(ins.volume)));
         node.set_label("Volume");
     });
+    let mut wheeled = false;
     let new = if resp.double_clicked() {
         Some(0.8)
     } else if let Some(nudge) = app.focus.nudge(ui, &resp) {
         Some(nudge.of(pos, 0.8))
     } else if let Some(next) = widgets::wheel_tweak(app, ui, &resp, pos) {
+        wheeled = true;
         Some(next)
     } else if ui.input(|input| input.modifiers.alt) {
         // A tenth of the travel for the same way of the pointer, from where the cap is.
@@ -439,7 +441,8 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
     };
     if let Some(pos) = new {
         // Every fader moved goes to the same level at once, in one command.
-        let mut params = json!({"insert": i, "volume": fader_to_gain(pos), "drag": app.drag_key(&id("volume"))});
+        let key = if wheeled { format!("{}.wheel", id("volume")) } else { id("volume") };
+        let mut params = json!({"insert": i, "volume": fader_to_gain(pos), "drag": app.drag_key(&key)});
         if moved.len() > 1 {
             params["inserts"] = json!(moved);
         }
