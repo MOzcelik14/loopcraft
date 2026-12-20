@@ -1653,7 +1653,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     // A stroke also takes the way to where the button was let go: a last move can come with the release.
     let stroking = matches!(app.playlist.drag, Some(Drag::Step { .. }));
-    if let (Some(drag), Some(pos)) = (app.playlist.drag, resp.interact_pointer_pos().filter(|_| resp.dragged() || stroking && resp.drag_stopped())) {
+    if let (Some(drag), Some(pos)) =
+        (app.playlist.drag, resp.interact_pointer_pos().filter(|_| resp.dragged_by(PointerButton::Primary) || stroking && resp.drag_stopped()))
+    {
         match drag {
             Drag::Curve { clip, automation, hit } => {
                 if let Some(c) = project.clips.get(clip) {
@@ -2204,7 +2206,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // right-button drag holds the delete tool for as long as it lasts.
     if let Some(pos) = app.playlist.sweep.at() {
         widgets::tool_cursor(ui, pos, Tool::Delete);
-    } else if resp.dragged() && matches!(app.playlist.drag, Some(Drag::Resize { .. } | Drag::Stretch { .. })) {
+    } else if resp.dragged_by(PointerButton::Primary) && matches!(app.playlist.drag, Some(Drag::Resize { .. } | Drag::Stretch { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     } else if let Some(pos) = resp.hover_pos() {
         match clip_at(pos).filter(|_| matches!(tool, Tool::Draw | Tool::Select)) {
