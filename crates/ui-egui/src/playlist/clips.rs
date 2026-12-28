@@ -49,6 +49,10 @@ const MAX_COLUMNS: usize = 4096;
 /// At most four MiB of peak pairs per playlist viewport. A collision replaces
 /// the previous entry. The derived store compares the full sample key on every read.
 const WAVE_SLOTS: u64 = 128;
+/// Maximum number of `PEAK_TILE_COLUMNS`-wide tiles retained for zoomed clips.
+/// At 256 columns × 8 bytes per pair, 2,048 tiles cap memory at four MiB while
+/// retaining overlapping tiles for many simultaneous visible wide clips.
+const WAVE_TILE_CAPACITY: usize = 2048;
 /// How far a group's bracket rises at each end, as a share of the clip picture's height.
 const BRACKET_LEG: f32 = 0.25;
 /// The hint of an automation clip under the pencil: it is drawn in, not moved about.
@@ -98,7 +102,7 @@ impl Sample {
     fn slice_tiles(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Vec<plots::PeakTile>> {
         let name = project.channels.get(self.channel)?.plugin.sample.as_str();
         let id = egui::Id::unique("playlist.waveform.slice");
-        Some(plots::kept_peak_tiles(ctx, id, (name, self.revision), &self.buffer, slice, WAVE_SLOTS as usize))
+        Some(plots::kept_peak_tiles(ctx, id, (name, self.revision), &self.buffer, slice, WAVE_TILE_CAPACITY))
     }
 }
 
@@ -1953,7 +1957,7 @@ fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
         s.execute("channel.add", &json!({"kind": "sampler", "sample": "long", "at": 0})).unwrap();
     }
     let tile = plots::PEAK_TILE_COLUMNS;
-    let total = tile * 200;
+    let total = tile * (WAVE_TILE_CAPACITY as u64 + 100);
     let slice = plots::PeakSlice { total, start: tile * 10, end: tile * 10 + tile * 3, mirrored: false };
     let read = |rig: &crate::rig::Rig, slice| {
         let s = &rig.app().session;
@@ -1991,23 +1995,73 @@ fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
         plots::peak_range(&AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 256]] }, total, newly_exposed.start, newly_exposed.start + tile, false);
     assert_eq!(*newly_exposed.peaks, expected, "newly exposed tile must carry the expected peaks");
 
-    // LRU promotion: inserting A and B, promoting A, then inserting WAVE_SLOTS - 1 other tiles retains A and evicts B.
+    // LRU promotion: inserting A and B, promoting A, then inserting WAVE_TILE_CAPACITY - 1 other tiles retains A and evicts B.
     let tile_a = plots::PeakSlice { start: tile * 50, end: tile * 50 + 1, ..slice };
     let tile_b = plots::PeakSlice { start: tile * 51, end: tile * 51 + 1, ..slice };
     let a = read(&rig, tile_a).pop().unwrap();
     let b = read(&rig, tile_b).pop().unwrap();
     let _ = read(&rig, tile_a);
-    for i in 0..(WAVE_SLOTS - 1) {
+    for i in 0..(WAVE_TILE_CAPACITY as u64 - 1) {
         let start = tile * (60 + i);
         let _ = read(&rig, plots::PeakSlice { start, end: start + 1, ..slice });
     }
-    assert!(Arc::ptr_eq(&a.peaks, &read(&rig, tile_a).pop().unwrap().peaks), "LRU hit must promote tile A past WAVE_SLOTS - 1 inserts");
+    assert!(Arc::ptr_eq(&a.peaks, &read(&rig, tile_a).pop().unwrap().peaks), "LRU hit must promote tile A past WAVE_TILE_CAPACITY - 1 inserts");
     assert!(!Arc::ptr_eq(&b.peaks, &read(&rig, tile_b).pop().unwrap().peaks), "unpromoted tile B must be evicted once capacity is exceeded");
+
+    // Re-populate `slice` and confirm it is a live cache hit before testing revision invalidation.
+    let before_replace = read(&rig, slice);
+    assert!(
+        before_replace.iter().zip(read(&rig, slice)).all(|(prev, now)| Arc::ptr_eq(&prev.peaks, &now.peaks)),
+        "target slice must be a live cache hit before revision replacement"
+    );
 
     // Changing the sample revision refreshes the cached tiles.
     rig.h.state_mut().session.add_sample("long", audio(0.75));
     rig.frames(1);
     let refreshed = read(&rig, slice);
-    assert!(!Arc::ptr_eq(&first[0].peaks, &refreshed[0].peaks), "changing the sample revision must refresh visible tiles");
-    assert_ne!(first[0].peaks, refreshed[0].peaks);
+    assert!(!Arc::ptr_eq(&before_replace[0].peaks, &refreshed[0].peaks), "changing the sample revision must refresh visible tiles");
+    assert_ne!(before_replace[0].peaks, refreshed[0].peaks);
+}
+
+#[test]
+fn zoomed_playlist_waveforms_retain_tiles_across_multiple_long_samples() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    session.view.browser = false;
+    let sample_count = 24usize;
+    let tile = plots::PEAK_TILE_COLUMNS;
+    let slice = plots::PeakSlice { total: tile * 32, start: tile * 4, end: tile * 10, mirrored: false };
+    let mut channel_ids = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        let name = format!("stem_{i}");
+        let amp = 0.1 + 0.03 * i as f32;
+        session.add_sample(&name, AudioBuffer { sample_rate: 8000, channels: vec![vec![amp; 256]] });
+        let made = session.execute("channel.add", &json!({"kind": "sampler", "sample": name})).unwrap();
+        let ch_idx = made["channel"].as_u64().unwrap_or(session.project.channels.len() as u64 - 1) as usize;
+        channel_ids.push(session.project.channels[ch_idx].id);
+    }
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let ctx = rig.h.ctx.clone();
+    let read_all = |rig: &crate::rig::Rig| -> Vec<Vec<plots::PeakTile>> {
+        let s = &rig.app().session;
+        channel_ids
+            .iter()
+            .map(|&id| {
+                let sample = Sample::of(s, &s.project, id).unwrap();
+                sample.slice_tiles(&ctx, &s.project, slice).unwrap()
+            })
+            .collect()
+    };
+
+    // 24 samples × 6 tiles = 144 tiles (> 128 legacy slots, well within WAVE_TILE_CAPACITY).
+    let first = read_all(&rig);
+    rig.frames(3);
+    let second = read_all(&rig);
+    for (prev_tiles, next_tiles) in first.iter().zip(&second) {
+        assert_eq!(prev_tiles.len(), 6);
+        for (a, b) in prev_tiles.iter().zip(next_tiles) {
+            assert!(Arc::ptr_eq(&a.peaks, &b.peaks), "unchanged visible waveform tiles must stay cached across redraws");
+        }
+    }
 }
