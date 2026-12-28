@@ -1538,7 +1538,7 @@ mod reversed_tests {
     fn zoomed_waveform_slice_stays_aligned_past_max_columns() {
         // Sound only in the last quarter of a long buffer, zoomed well beyond MAX_COLUMNS (4,096).
         let frames = 100_000usize;
-        let total_columns = MAX_COLUMNS * 5;
+        let total_columns = super::MAX_COLUMNS * 5;
         let sound = (0..frames).map(|i| if i >= frames * 3 / 4 { 0.5 } else { 0.0 }).collect();
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
 
