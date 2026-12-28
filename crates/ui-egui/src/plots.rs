@@ -96,56 +96,88 @@ pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&
     derived(ctx, id, &(name, revision, columns), || peak_columns(buf, columns))
 }
 
-type SliceKey = (String, u64, PeakSlice);
+/// Number of display columns stored in each cached tile of a wide waveform.
+/// Aligning cache entries to fixed tiles lets smooth scrolling reuse every overlapping
+/// tile and compute only newly exposed edges.
+pub(crate) const PEAK_TILE_COLUMNS: u64 = 256;
 
-/// Bounded LRU cache of visible waveform slices stored in egui context temp data.
-/// Keeps distinct active slices in separate entries (avoiding hash-slot thrashing) while
-/// evicting the least-recently-used entry once `capacity` is reached.
-#[derive(Default)]
-struct SliceCache {
-    entries: Vec<(SliceKey, Arc<Vec<(f32, f32)>>)>,
+/// One cached tile of a wide waveform, covering display columns `start..start + peaks.len()`.
+pub(crate) struct PeakTile {
+    pub(crate) start: u64,
+    pub(crate) peaks: Arc<Vec<(f32, f32)>>,
 }
 
-/// The [`peak_range`] of `slice` for the sample the project names `name` (`buf`, at the session's
-/// `revision` of it), kept in a bounded LRU cache under `id`: recomputed only when the sample,
-/// revision, or visible slice changes, without hash-slot collisions evicting active clips.
-pub(crate) fn kept_peak_range(
+type TileKey = (String, u64, u64, bool, u64);
+
+/// Bounded LRU cache of fixed-width waveform peak tiles stored in egui context temp data.
+/// Keeps distinct active tiles in separate entries (avoiding hash-slot thrashing) while
+/// evicting the least-recently-used entry once `capacity` is reached.
+#[derive(Default)]
+struct TileCache {
+    entries: Vec<(TileKey, Arc<Vec<(f32, f32)>>)>,
+}
+
+/// The [`peak_range`] tiles covering `slice` for the sample the project names `name` (`buf`, at
+/// the session's `revision` of it), kept in a bounded LRU cache under `id`. Each tile is aligned
+/// to [`PEAK_TILE_COLUMNS`] so smooth scrolling reuses overlapping tiles and computes only newly
+/// exposed columns.
+pub(crate) fn kept_peak_tiles(
     ctx: &egui::Context,
     id: egui::Id,
     (name, revision): (&str, u64),
     buf: &AudioBuffer,
     slice: PeakSlice,
     capacity: usize,
-) -> Arc<Vec<(f32, f32)>> {
-    let cache: Arc<Mutex<SliceCache>> = ctx.data_mut(|d| {
-        if let Some(existing) = d.get_temp::<Arc<Mutex<SliceCache>>>(id) {
+) -> Vec<PeakTile> {
+    if slice.start >= slice.end {
+        return Vec::new();
+    }
+    let cache: Arc<Mutex<TileCache>> = ctx.data_mut(|d| {
+        if let Some(existing) = d.get_temp::<Arc<Mutex<TileCache>>>(id) {
             existing
         } else {
-            let created = Arc::new(Mutex::new(SliceCache::default()));
+            let created = Arc::new(Mutex::new(TileCache::default()));
             d.insert_temp(id, Arc::clone(&created));
             created
         }
     });
-    if let Ok(mut guard) = cache.lock()
-        && let Some(pos) = guard.entries.iter().position(|((n, rev, s), _)| *rev == revision && *s == slice && n == name)
-    {
-        let hit = guard.entries.remove(pos);
-        let peaks = Arc::clone(&hit.1);
-        guard.entries.push(hit);
-        return peaks;
+    let first_tile = slice.start / PEAK_TILE_COLUMNS;
+    let last_tile = (slice.end - 1) / PEAK_TILE_COLUMNS;
+    let limit = capacity.max(1);
+    let mut out = Vec::with_capacity((last_tile - first_tile + 1) as usize);
+    for tile in first_tile..=last_tile {
+        let tile_start = tile * PEAK_TILE_COLUMNS;
+        let cached = cache.lock().ok().and_then(|mut guard| {
+            let pos = guard.entries.iter().position(|((n, rev, total, mirrored, t), _)| {
+                *rev == revision && *total == slice.total && *mirrored == slice.mirrored && *t == tile && n == name
+            })?;
+            let hit = guard.entries.remove(pos);
+            let peaks = Arc::clone(&hit.1);
+            guard.entries.push(hit);
+            Some(peaks)
+        });
+        let peaks = match cached {
+            Some(peaks) => peaks,
+            None => {
+                let tile_end = tile_start.saturating_add(PEAK_TILE_COLUMNS).min(slice.total);
+                let peaks = Arc::new(peak_range(buf, slice.total, tile_start, tile_end, slice.mirrored));
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(pos) = guard.entries.iter().position(|((n, rev, total, mirrored, t), _)| {
+                        *rev == revision && *total == slice.total && *mirrored == slice.mirrored && *t == tile && n == name
+                    }) {
+                        guard.entries.remove(pos);
+                    }
+                    while guard.entries.len() >= limit {
+                        guard.entries.remove(0);
+                    }
+                    guard.entries.push(((name.to_owned(), revision, slice.total, slice.mirrored, tile), Arc::clone(&peaks)));
+                }
+                peaks
+            }
+        };
+        out.push(PeakTile { start: tile_start, peaks });
     }
-    let peaks = Arc::new(peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.entries.iter().position(|((n, rev, s), _)| *rev == revision && *s == slice && n == name) {
-            guard.entries.remove(pos);
-        }
-        let limit = capacity.max(1);
-        while guard.entries.len() >= limit {
-            guard.entries.remove(0);
-        }
-        guard.entries.push(((name.to_owned(), revision, slice), Arc::clone(&peaks)));
-    }
-    peaks
+    out
 }
 
 /// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
@@ -162,10 +194,10 @@ pub(crate) fn visible_slice(clip_x: egui::Rangef, rect: Rect, mirrored: bool) ->
     (start < end).then_some(PeakSlice { total, start, end, mirrored })
 }
 
-/// Screen x coordinate of column `offset` within `slice` of `rect`, computed in `f64` so
+/// Screen x coordinate of column `col` of `rect`, computed in `f64` so
 /// adjacent columns remain one point apart even past `f32`'s exact integer limit (`2^24`).
-fn slice_column_x(rect: Rect, slice: PeakSlice, offset: usize) -> f32 {
-    (f64::from(rect.left()) + (slice.start + offset as u64) as f64) as f32
+fn slice_column_x(rect: Rect, col: u64) -> f32 {
+    (f64::from(rect.left()) + col as f64) as f32
 }
 
 /// Paints `peaks` as a waveform across `rect`, a column a point from the left edge, or from the right edge back when
@@ -180,12 +212,23 @@ pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32
     }));
 }
 
-/// Paints precomputed `peaks` for `slice` across `rect`, one column per on-screen point.
+/// Paints precomputed `tiles` covering `slice` across `rect`, one column per on-screen point.
 /// Used when `rect` is wider than the cached full-clip peak table so zoomed-in clips stay detailed
-/// across their entire length while reusing cached visible slices across repaints.
-pub(crate) fn waveform_slice(cx: &ContentPainterCx<'_>, rect: Rect, slice: PeakSlice, peaks: &[(f32, f32)]) {
+/// across their entire length while reusing cached overlapping tiles during smooth scrolling.
+pub(crate) fn waveform_slice(cx: &ContentPainterCx<'_>, rect: Rect, slice: PeakSlice, tiles: &[PeakTile]) {
     let line = column(cx, rect);
-    cx.painter.extend(peaks.iter().enumerate().map(|(i, peak)| line(slice_column_x(rect, slice, i), *peak)));
+    for tile in tiles {
+        let tile_end = tile.start.saturating_add(tile.peaks.len() as u64);
+        let vis_start = slice.start.max(tile.start);
+        let vis_end = slice.end.min(tile_end);
+        if vis_start >= vis_end {
+            continue;
+        }
+        cx.painter.extend((vis_start..vis_end).filter_map(|col| {
+            let peak = tile.peaks.get((col - tile.start) as usize)?;
+            Some(line(slice_column_x(rect, col), *peak))
+        }));
+    }
 }
 
 /// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
@@ -890,7 +933,7 @@ fn waveform_slice_columns_stay_one_point_apart_past_f32_integer_limit() {
     let clip_x = egui::Rangef::new(100.0, 200.0);
     let slice = visible_slice(clip_x, rect, false).expect("visible slice");
     assert!(slice.start > 16_777_216, "start {} must exceed f32's exact integer limit", slice.start);
-    let xs: Vec<f32> = (0..(slice.end - slice.start) as usize).map(|i| slice_column_x(rect, slice, i)).collect();
+    let xs: Vec<f32> = (slice.start..slice.end).map(|col| slice_column_x(rect, col)).collect();
     assert!(xs.len() >= 100);
     for pair in xs.windows(2) {
         assert_eq!(pair[1] - pair[0], 1.0, "adjacent columns collapsed or gapped: {pair:?}");

@@ -95,10 +95,10 @@ impl Sample {
         Some(plots::kept_peaks(ctx, id, (name, self.revision), &self.buffer, columns))
     }
 
-    fn slice_peaks(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Arc<Vec<(f32, f32)>>> {
+    fn slice_tiles(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Vec<plots::PeakTile>> {
         let name = project.channels.get(self.channel)?.plugin.sample.as_str();
         let id = egui::Id::unique("playlist.waveform.slice");
-        Some(plots::kept_peak_range(ctx, id, (name, self.revision), &self.buffer, slice, WAVE_SLOTS as usize))
+        Some(plots::kept_peak_tiles(ctx, id, (name, self.revision), &self.buffer, slice, WAVE_SLOTS as usize))
     }
 }
 
@@ -275,9 +275,9 @@ impl ClipLaneData<'_> {
                     if inner.width() > MAX_COLUMNS as f32 {
                         cx.clipped(played, |cx| {
                             if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, mirrored)
-                                && let Some(peaks) = sample.slice_peaks(cx.painter.ctx(), self.project, slice)
+                                && let Some(tiles) = sample.slice_tiles(cx.painter.ctx(), self.project, slice)
                             {
-                                plots::waveform_slice(cx, inner, slice, &peaks);
+                                plots::waveform_slice(cx, inner, slice, &tiles);
                             }
                         });
                     } else if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
@@ -1952,44 +1952,62 @@ fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
         s.add_sample("long", audio(0.25));
         s.execute("channel.add", &json!({"kind": "sampler", "sample": "long", "at": 0})).unwrap();
     }
-    let slice = plots::PeakSlice { total: (MAX_COLUMNS * 4) as u64, start: (MAX_COLUMNS * 2) as u64, end: (MAX_COLUMNS * 2 + 400) as u64, mirrored: false };
+    let tile = plots::PEAK_TILE_COLUMNS;
+    let total = tile * 200;
+    let slice = plots::PeakSlice { total, start: tile * 10, end: tile * 10 + tile * 3, mirrored: false };
     let read = |rig: &crate::rig::Rig, slice| {
         let s = &rig.app().session;
         let sample = Sample::of(s, &s.project, s.project.channels[0].id).unwrap();
-        sample.slice_peaks(&ctx, &s.project, slice).unwrap()
+        sample.slice_tiles(&ctx, &s.project, slice).unwrap()
     };
 
     let first = read(&rig, slice);
+    assert_eq!(first.len(), 3);
     rig.frames(3);
     let after_redraws = read(&rig, slice);
-    assert!(Arc::ptr_eq(&first, &after_redraws), "repeated redraws at fixed zoom and scroll must reuse visible peaks");
-
-    // Two distinct slices that collide modulo WAVE_SLOTS must both remain cached across redraws.
-    let slot = |s: plots::PeakSlice| {
-        let mut h = DefaultHasher::new();
-        ("long", s).hash(&mut h);
-        h.finish() % WAVE_SLOTS
-    };
-    let colliding = (1u64..10_000)
-        .map(|shift| plots::PeakSlice { start: slice.start + shift, end: slice.end + shift, ..slice })
-        .find(|&s| slot(s) == slot(slice))
-        .expect("a colliding slice exists within WAVE_SLOTS steps");
-    let second = read(&rig, colliding);
-    assert!(!Arc::ptr_eq(&first, &second), "a different visible interval must not reuse the previous slice");
-    rig.frames(2);
-    assert!(Arc::ptr_eq(&first, &read(&rig, slice)), "colliding slice must not evict the first active slice");
-    assert!(Arc::ptr_eq(&second, &read(&rig, colliding)), "colliding slice must itself be reused across redraws");
-
-    // Bounded eviction: filling past WAVE_SLOTS evicts the least-recently-used entry.
-    for i in 0..WAVE_SLOTS {
-        let other = plots::PeakSlice { start: i, end: i + 10, ..slice };
-        let _ = read(&rig, other);
+    assert_eq!(first.len(), after_redraws.len());
+    for (a, b) in first.iter().zip(&after_redraws) {
+        assert!(Arc::ptr_eq(&a.peaks, &b.peaks), "repeated redraws at fixed zoom and scroll must reuse tiles");
     }
-    assert!(!Arc::ptr_eq(&first, &read(&rig, slice)), "filling past WAVE_SLOTS must evict older entries");
 
+    // Smooth scrolling by 1 column reuses every overlapping tile without rescanning.
+    let nudged = plots::PeakSlice { start: slice.start + 1, end: slice.end + 1, ..slice };
+    let nudged_tiles = read(&rig, nudged);
+    for prev in &first {
+        let found = nudged_tiles.iter().find(|t| t.start == prev.start).expect("overlapping tile remains present");
+        assert!(Arc::ptr_eq(&prev.peaks, &found.peaks), "1-column smooth scroll must reuse overlapping tile at {}", prev.start);
+    }
+
+    // Scrolling across a tile boundary reuses overlapping tiles and computes exact peaks for the new edge.
+    let shifted = plots::PeakSlice { start: slice.start + tile / 2, end: slice.end + tile / 2, ..slice };
+    let shifted_tiles = read(&rig, shifted);
+    assert_eq!(shifted_tiles.len(), 4);
+    for prev in &first {
+        let found = shifted_tiles.iter().find(|t| t.start == prev.start).expect("overlapping tile present after shift");
+        assert!(Arc::ptr_eq(&prev.peaks, &found.peaks), "overlapping tile at {} must be reused when scrolling", prev.start);
+    }
+    let newly_exposed = shifted_tiles.last().unwrap();
+    let expected =
+        plots::peak_range(&AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 256]] }, total, newly_exposed.start, newly_exposed.start + tile, false);
+    assert_eq!(*newly_exposed.peaks, expected, "newly exposed tile must carry the expected peaks");
+
+    // LRU promotion: inserting A and B, promoting A, then inserting WAVE_SLOTS - 1 other tiles retains A and evicts B.
+    let tile_a = plots::PeakSlice { start: tile * 50, end: tile * 50 + 1, ..slice };
+    let tile_b = plots::PeakSlice { start: tile * 51, end: tile * 51 + 1, ..slice };
+    let a = read(&rig, tile_a).pop().unwrap();
+    let b = read(&rig, tile_b).pop().unwrap();
+    let _ = read(&rig, tile_a);
+    for i in 0..(WAVE_SLOTS - 1) {
+        let start = tile * (60 + i);
+        let _ = read(&rig, plots::PeakSlice { start, end: start + 1, ..slice });
+    }
+    assert!(Arc::ptr_eq(&a.peaks, &read(&rig, tile_a).pop().unwrap().peaks), "LRU hit must promote tile A past WAVE_SLOTS - 1 inserts");
+    assert!(!Arc::ptr_eq(&b.peaks, &read(&rig, tile_b).pop().unwrap().peaks), "unpromoted tile B must be evicted once capacity is exceeded");
+
+    // Changing the sample revision refreshes the cached tiles.
     rig.h.state_mut().session.add_sample("long", audio(0.75));
     rig.frames(1);
     let refreshed = read(&rig, slice);
-    assert!(!Arc::ptr_eq(&first, &refreshed), "changing the sample revision must refresh visible peaks");
-    assert_ne!(first, refreshed);
+    assert!(!Arc::ptr_eq(&first[0].peaks, &refreshed[0].peaks), "changing the sample revision must refresh visible tiles");
+    assert_ne!(first[0].peaks, refreshed[0].peaks);
 }
