@@ -48,17 +48,27 @@ const Q_WHEEL_OCTAVE: f32 = 120.0;
 /// A 96th of an octave: the spectrum shows the loudest bin this near each frequency where the bins crowd.
 const NEAR: f64 = 1.007_246;
 
+/// The visible slice of a wide waveform: `start..end` out of `total` columns, and whether the
+/// sample is read in reverse (`mirrored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PeakSlice {
+    pub(crate) total: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) mirrored: bool,
+}
+
 /// The lowest and highest sample of `buf`'s first channel in each of `columns` equal columns: the min/max picture of a
 /// waveform, one column a point.
 pub(crate) fn peak_columns(buf: &AudioBuffer, columns: usize) -> Vec<(f32, f32)> {
-    let columns = columns.max(1);
+    let columns = columns.max(1) as u64;
     peak_range(buf, columns, 0, columns, false)
 }
 
 /// The min/max peak pairs for display columns `start_col..end_col` of a waveform spanning
 /// `total_columns` points across `buf`'s first channel. When `mirrored` is set, column `0` reads
 /// the end of the sample so reversed playback aligns left-to-right.
-pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: usize, start_col: usize, end_col: usize, mirrored: bool) -> Vec<(f32, f32)> {
+pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: u64, start_col: u64, end_col: u64, mirrored: bool) -> Vec<(f32, f32)> {
     let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
     let total = total_columns.max(1);
     let end = end_col.min(total);
@@ -66,13 +76,14 @@ pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: usize, start_col: usi
         return Vec::new();
     }
     // The columns share the whole sample out: of one with fewer samples than columns, each shows the sample it lies on.
-    let edge = |i: usize| (i as u64 * samples.len() as u64 / total as u64) as usize;
+    // Use u128 so `i * samples.len()` never overflows even for very long, deeply zoomed clips.
+    let edge = |i: u128| (i * samples.len() as u128 / u128::from(total)) as usize;
     let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
     (start_col..end)
         .map(|col| {
             let i = if mirrored { total - 1 - col } else { col };
-            let from = edge(i);
-            let to = edge(i + 1).max(from + 1);
+            let from = edge(u128::from(i));
+            let to = edge(u128::from(i) + 1).max(from + 1);
             column(samples.get(from..to).unwrap_or_default())
         })
         .collect()
@@ -83,6 +94,33 @@ pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: usize, start_col: usi
 /// sample or the width changes. A sample is known by its name and its revision, never by its address.
 pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, columns: usize) -> Arc<Vec<(f32, f32)>> {
     derived(ctx, id, &(name, revision, columns), || peak_columns(buf, columns))
+}
+
+/// The [`peak_range`] of `slice` for the sample the project names `name` (`buf`, at the session's
+/// `revision` of it), kept in the framework's derived store under `id`: recomputed only when the
+/// sample, revision, or visible slice changes.
+pub(crate) fn kept_peak_range(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, slice: PeakSlice) -> Arc<Vec<(f32, f32)>> {
+    derived(ctx, id, &(name, revision, slice), || peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored))
+}
+
+/// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
+/// Uses `f64` so offsets past `f32`'s exact integer limit (`2^24`) stay exact.
+pub(crate) fn visible_slice(clip_x: egui::Rangef, rect: Rect, mirrored: bool) -> Option<PeakSlice> {
+    let seen = clip_x.expand(1.0).intersection(rect.x_range());
+    let width = f64::from(rect.right()) - f64::from(rect.left());
+    if seen.min >= seen.max || !(width.is_finite() && width > 0.0) {
+        return None;
+    }
+    let total = (width.ceil().max(1.0) as u64).max(1);
+    let start = ((f64::from(seen.min) - f64::from(rect.left())).floor().max(0.0) as u64).min(total);
+    let end = ((f64::from(seen.max) - f64::from(rect.left())).ceil().max(0.0) as u64).min(total);
+    (start < end).then_some(PeakSlice { total, start, end, mirrored })
+}
+
+/// Screen x coordinate of column `offset` within `slice` of `rect`, computed in `f64` so
+/// adjacent columns remain one point apart even past `f32`'s exact integer limit (`2^24`).
+fn slice_column_x(rect: Rect, slice: PeakSlice, offset: usize) -> f32 {
+    (f64::from(rect.left()) + (slice.start + offset as u64) as f64) as f32
 }
 
 /// Paints `peaks` as a waveform across `rect`, a column a point from the left edge, or from the right edge back when
@@ -97,21 +135,12 @@ pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32
     }));
 }
 
-/// Paints only the visible slice of `buf`'s waveform across `rect`, computing one min/max column
-/// per on-screen point directly from the sample range in view. Used when `rect` is wider than the
-/// cached peak table so zoomed-in clips stay detailed across their entire length instead of
-/// compressing into the first `MAX_COLUMNS` points.
-pub(crate) fn waveform_visible(cx: &ContentPainterCx<'_>, rect: Rect, buf: &AudioBuffer, mirrored: bool) {
-    let seen = cx.painter.clip_rect().x_range().expand(1.0).intersection(rect.x_range());
-    if seen.min >= seen.max || rect.width() <= 0.0 {
-        return;
-    }
-    let total = (rect.width().ceil() as usize).max(1);
-    let start = ((seen.min - rect.left()).floor().max(0.0) as usize).min(total);
-    let end = ((seen.max - rect.left()).ceil().max(0.0) as usize).min(total);
-    let peaks = peak_range(buf, total, start, end, mirrored);
+/// Paints precomputed `peaks` for `slice` across `rect`, one column per on-screen point.
+/// Used when `rect` is wider than the cached full-clip peak table so zoomed-in clips stay detailed
+/// across their entire length while reusing cached visible slices across repaints.
+pub(crate) fn waveform_slice(cx: &ContentPainterCx<'_>, rect: Rect, slice: PeakSlice, peaks: &[(f32, f32)]) {
     let line = column(cx, rect);
-    cx.painter.extend(peaks.into_iter().enumerate().map(|(i, peak)| line(rect.left() + (start + i) as f32, peak)));
+    cx.painter.extend(peaks.iter().enumerate().map(|(i, peak)| line(slice_column_x(rect, slice, i), *peak)));
 }
 
 /// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
@@ -807,4 +836,40 @@ fn the_analyser_receives_a_live_spectrum_while_open() {
     );
     rig.run("view.closePlugins", json!({}));
     assert!(rig.app().heard.spectra.is_empty(), "closing the analyser stops asking for bins");
+}
+
+#[test]
+fn waveform_slice_columns_stay_one_point_apart_past_f32_integer_limit() {
+    // A clip whose start lies 20 million points left of the viewport (past f32's 2^24 exact-integer limit).
+    let rect = Rect::from_min_max(pos2(-20_000_000.0, 0.0), pos2(5_000_000.0, 40.0));
+    let clip_x = egui::Rangef::new(100.0, 200.0);
+    let slice = visible_slice(clip_x, rect, false).expect("visible slice");
+    assert!(slice.start > 16_777_216, "start {} must exceed f32's exact integer limit", slice.start);
+    let xs: Vec<f32> = (0..(slice.end - slice.start) as usize).map(|i| slice_column_x(rect, slice, i)).collect();
+    assert!(xs.len() >= 100);
+    for pair in xs.windows(2) {
+        assert_eq!(pair[1] - pair[0], 1.0, "adjacent columns collapsed or gapped: {pair:?}");
+    }
+}
+
+#[test]
+fn peak_range_maps_late_columns_without_u64_overflow() {
+    // 1,000 frames with a loud tail in the last 100 frames; total_columns * frames exceeds u64::MAX.
+    let frames = 1_000usize;
+    let total_columns = 20_000_000_000_000_000u64;
+    assert!(u128::from(total_columns - 1) * frames as u128 > u128::from(u64::MAX));
+    let sound = (0..frames).map(|i| if i >= 900 { 0.75 } else { 0.1 }).collect();
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
+
+    let tail = peak_range(&buf, total_columns, total_columns - 4, total_columns, false);
+    assert_eq!(tail.len(), 4);
+    assert!(tail.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "expected tail amplitude: {tail:?}");
+
+    let head_reversed = peak_range(&buf, total_columns, 0, 4, true);
+    assert_eq!(head_reversed.len(), 4);
+    assert!(head_reversed.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "reversed head should map to tail: {head_reversed:?}");
+
+    let tail_reversed = peak_range(&buf, total_columns, total_columns - 4, total_columns, true);
+    assert_eq!(tail_reversed.len(), 4);
+    assert!(tail_reversed.iter().all(|&(_, hi)| (hi - 0.1).abs() < 1e-6), "reversed tail should map to head: {tail_reversed:?}");
 }

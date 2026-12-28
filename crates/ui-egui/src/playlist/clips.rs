@@ -94,6 +94,15 @@ impl Sample {
         let id = egui::Id::unique("playlist.waveform").with(slot);
         Some(plots::kept_peaks(ctx, id, (name, self.revision), &self.buffer, columns))
     }
+
+    fn slice_peaks(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Arc<Vec<(f32, f32)>>> {
+        let name = project.channels.get(self.channel)?.plugin.sample.as_str();
+        let mut slot = DefaultHasher::new();
+        (name, slice).hash(&mut slot);
+        let slot = slot.finish() % WAVE_SLOTS;
+        let id = egui::Id::unique("playlist.waveform.slice").with(slot);
+        Some(plots::kept_peak_range(ctx, id, (name, self.revision), &self.buffer, slice))
+    }
 }
 
 /// One placement of an automation clip. Hold its sampled trace only for this pass,
@@ -267,7 +276,13 @@ impl ClipLaneData<'_> {
                 } else {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
                     if inner.width() > MAX_COLUMNS as f32 {
-                        cx.clipped(played, |cx| plots::waveform_visible(cx, inner, &sample.buffer, mirrored));
+                        cx.clipped(played, |cx| {
+                            if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, mirrored)
+                                && let Some(peaks) = sample.slice_peaks(cx.painter.ctx(), self.project, slice)
+                            {
+                                plots::waveform_slice(cx, inner, slice, &peaks);
+                            }
+                        });
                     } else if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
                         cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
                     }
@@ -1535,25 +1550,61 @@ mod reversed_tests {
     }
 
     #[test]
-    fn zoomed_waveform_slice_stays_aligned_past_max_columns() {
-        // Sound only in the last quarter of a long buffer, zoomed well beyond MAX_COLUMNS (4,096).
-        let frames = 100_000usize;
-        let total_columns = super::MAX_COLUMNS * 5;
-        let sound = (0..frames).map(|i| if i >= frames * 3 / 4 { 0.5 } else { 0.0 }).collect();
-        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
+    fn zoomed_playlist_clip_paints_waveform_columns_beyond_max_columns() {
+        // 8 seconds at 8,000 Hz (1,536 ticks at 120 BPM): quiet first half, loud second half.
+        let frames = 64_000usize;
+        let sound: Vec<f32> = (0..frames)
+            .map(|i| {
+                let amp = if i < frames / 2 { 0.15 } else { 0.85 };
+                if i & 1 == 0 { amp } else { -amp }
+            })
+            .collect();
+        let mean = |xs: &[f32]| xs.iter().copied().sum::<f32>() / xs.len().max(1) as f32;
 
-        // Unmirrored: the early slice is silent; the slice past MAX_COLUMNS in the final quarter is loud.
-        let early = crate::plots::peak_range(&buf, total_columns, 0, 1000, false);
-        let late = crate::plots::peak_range(&buf, total_columns, total_columns - 1000, total_columns, false);
-        assert_eq!((early.len(), late.len()), (1000, 1000));
-        assert!(early.iter().all(|&(_, hi)| hi == 0.0), "early slice must stay silent when zoomed in");
-        assert!(late.iter().all(|&(_, hi)| hi > 0.4), "late slice past MAX_COLUMNS must carry the tail audio");
+        for reversed in [false, true] {
+            let mut session = Session::default();
+            session.view.browser = false;
+            session.add_sample("two_halves", AudioBuffer { sample_rate: 8000, channels: vec![sound.clone()] });
+            let made = session.execute("channel.add", &json!({"kind": "sampler", "sample": "two_halves"})).unwrap();
+            let ch = made["channel"].as_u64().unwrap_or(session.project.channels.len() as u64 - 1) as usize;
+            Arc::make_mut(&mut session.project).tempo = 120.0;
+            session.execute("playlist.addClip", &json!({"audio": ch, "track": 0, "start": 0, "len": 1536})).unwrap();
+            if reversed {
+                session.execute("playlist.clipProps", &json!({"clip": 0, "reversed": true})).unwrap();
+            }
+            let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+            // 6 points/tick -> 9,216 points wide (> 2 * MAX_COLUMNS).
+            let pps = 6.0 / crate::grid::tick(1.0).seconds();
 
-        // Mirrored (reversed playback): the audio moves to the start of the zoomed clip.
-        let rev_early = crate::plots::peak_range(&buf, total_columns, 0, 1000, true);
-        let rev_late = crate::plots::peak_range(&buf, total_columns, total_columns - 1000, total_columns, true);
-        assert!(rev_early.iter().all(|&(_, hi)| hi > 0.4), "reversed early slice must carry the tail audio");
-        assert!(rev_late.iter().all(|&(_, hi)| hi == 0.0), "reversed late slice must be silent");
+            let paint_heights = |rig: &mut crate::rig::Rig, start_tick: u32| -> Vec<f32> {
+                rig.h.state_mut().playlist.view = craft::timeline::TimeView::new(crate::grid::at(start_tick), pps);
+                rig.frames(2);
+                let clip = rig.rect("playlist.clip.0");
+                let (left, right) = (clip.left() + 4.0, clip.right() - 4.0);
+                rig.painted()
+                    .iter()
+                    .filter_map(|painted| match painted.shape {
+                        egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x && a.x > left && a.x < right && clip.contains(a) && clip.contains(b) => {
+                            Some((b.y - a.y).abs())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            let early = paint_heights(&mut rig, 0);
+            assert!(1536.0 * rig.app().playlist.px_per_tick() > super::MAX_COLUMNS as f32 * 2.0, "clip must exceed MAX_COLUMNS");
+            // Tick 1,000 lies at 6,000 points into the clip, well beyond MAX_COLUMNS (4,096).
+            let late = paint_heights(&mut rig, 1000);
+            assert!(early.len() > 100, "reversed={reversed}: early viewport painted {} columns", early.len());
+            assert!(late.len() > 100, "reversed={reversed}: late viewport past MAX_COLUMNS painted {} columns", late.len());
+            let (early_mean, late_mean) = (mean(&early), mean(&late));
+            if reversed {
+                assert!(early_mean > late_mean * 2.5, "reversed clip should be louder early ({early_mean}) than late ({late_mean})");
+            } else {
+                assert!(late_mean > early_mean * 2.5, "forward clip should be louder late ({late_mean}) than early ({early_mean})");
+            }
+        }
     }
 
     #[test]
@@ -1888,4 +1939,40 @@ fn playlist_waveforms_reuse_peaks_until_the_audio_or_resolution_changes() {
     let opened = read(session, 8.0);
     assert_ne!(opened, replaced);
     assert_ne!(opened, narrow);
+}
+
+#[test]
+fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    session.view.browser = false;
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let ctx = rig.h.ctx.clone();
+    let audio = |amplitude| AudioBuffer { sample_rate: 8000, channels: vec![vec![amplitude; 256]] };
+    {
+        let s = &mut rig.h.state_mut().session;
+        s.add_sample("long", audio(0.25));
+        s.execute("channel.add", &json!({"kind": "sampler", "sample": "long", "at": 0})).unwrap();
+    }
+    let slice = plots::PeakSlice { total: (MAX_COLUMNS * 4) as u64, start: (MAX_COLUMNS * 2) as u64, end: (MAX_COLUMNS * 2 + 400) as u64, mirrored: false };
+    let read = |rig: &crate::rig::Rig, slice| {
+        let s = &rig.app().session;
+        let sample = Sample::of(s, &s.project, s.project.channels[0].id).unwrap();
+        sample.slice_peaks(&ctx, &s.project, slice).unwrap()
+    };
+
+    let first = read(&rig, slice);
+    rig.frames(3);
+    let after_redraws = read(&rig, slice);
+    assert!(Arc::ptr_eq(&first, &after_redraws), "repeated redraws at fixed zoom and scroll must reuse visible peaks");
+
+    let shifted = plots::PeakSlice { start: slice.start + 100, end: slice.end + 100, ..slice };
+    assert!(!Arc::ptr_eq(&first, &read(&rig, shifted)), "a different visible interval must not reuse the previous slice");
+
+    rig.h.state_mut().session.add_sample("long", audio(0.75));
+    rig.frames(1);
+    let refreshed = read(&rig, slice);
+    assert!(!Arc::ptr_eq(&first, &refreshed), "changing the sample revision must refresh visible peaks");
+    assert_ne!(first, refreshed);
 }
