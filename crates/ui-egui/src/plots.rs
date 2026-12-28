@@ -8,6 +8,7 @@
 //! clips paint their audio with [`waveform_from`] over [`peak_columns`], kept by [`kept_peaks`].
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -58,18 +59,25 @@ pub(crate) struct PeakSlice {
     pub(crate) mirrored: bool,
 }
 
-/// The lowest and highest sample of `buf`'s first channel in each of `columns` equal columns: the min/max picture of a
-/// waveform, one column a point.
-pub(crate) fn peak_columns(buf: &AudioBuffer, columns: usize) -> Vec<(f32, f32)> {
+/// The lowest and highest sample of `buf`'s `channel`, over its `frames`, in each of `columns` equal columns: the
+/// min/max picture of a waveform, one column a point.
+pub(crate) fn peak_columns(buf: &AudioBuffer, part: (usize, Range<usize>), columns: usize) -> Vec<(f32, f32)> {
     let columns = columns.max(1) as u64;
-    peak_range(buf, columns, 0, columns, false)
+    peak_range(buf, part, columns, 0, columns, false)
 }
 
 /// The min/max peak pairs for display columns `start_col..end_col` of a waveform spanning
-/// `total_columns` points across `buf`'s first channel. When `mirrored` is set, column `0` reads
-/// the end of the sample so reversed playback aligns left-to-right.
-pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: u64, start_col: u64, end_col: u64, mirrored: bool) -> Vec<(f32, f32)> {
-    let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
+/// `total_columns` points across `buf`'s `channel` over `frames`. When `mirrored` is set, column
+/// `0` reads the end of the sample so reversed playback aligns left-to-right.
+pub(crate) fn peak_range(
+    buf: &AudioBuffer,
+    (channel, frames): (usize, Range<usize>),
+    total_columns: u64,
+    start_col: u64,
+    end_col: u64,
+    mirrored: bool,
+) -> Vec<(f32, f32)> {
+    let samples = buf.channels.get(channel).and_then(|c| c.get(frames)).unwrap_or_default();
     let total = total_columns.max(1);
     let end = end_col.min(total);
     if samples.is_empty() || start_col >= end {
@@ -89,11 +97,19 @@ pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: u64, start_col: u64, 
         .collect()
 }
 
-/// The [`peak_columns`] of the sample the project names `name` (`buf`, at the session's `revision` of it), kept in the
-/// framework's derived store under `id`: made when the sample is first shown at a width, then again only when the
-/// sample or the width changes. A sample is known by its name and its revision, never by its address.
-pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, columns: usize) -> Arc<Vec<(f32, f32)>> {
-    derived(ctx, id, &(name, revision, columns), || peak_columns(buf, columns))
+/// The [`peak_columns`] of the `part` (channel and frames) of the sample the project names `name` (`buf`, at the
+/// session's `revision` of it), kept in the framework's derived store under `id`: made when the sample is first shown
+/// at a width, then again only when the sample, the part or the width changes. A sample is known by its name and its
+/// revision, never by its address.
+pub(crate) fn kept_peaks(
+    ctx: &egui::Context,
+    id: egui::Id,
+    (name, revision): (&str, u64),
+    part: (usize, Range<usize>),
+    buf: &AudioBuffer,
+    columns: usize,
+) -> Arc<Vec<(f32, f32)>> {
+    derived(ctx, id, &(name, revision, part.clone(), columns), || peak_columns(buf, part, columns))
 }
 
 /// Number of display columns stored in each cached tile of a wide waveform.
@@ -107,7 +123,7 @@ pub(crate) struct PeakTile {
     pub(crate) peaks: Arc<Vec<(f32, f32)>>,
 }
 
-type TileKey = (String, u64, u64, bool, u64);
+type TileKey = (String, u64, usize, usize, usize, u64, bool, u64);
 
 /// Bounded LRU cache of fixed-width waveform peak tiles stored in egui context temp data.
 /// Keeps distinct active tiles in separate entries (avoiding hash-slot thrashing) while
@@ -117,14 +133,15 @@ struct TileCache {
     entries: Vec<(TileKey, Arc<Vec<(f32, f32)>>)>,
 }
 
-/// The [`peak_range`] tiles covering `slice` for the sample the project names `name` (`buf`, at
-/// the session's `revision` of it), kept in a bounded LRU cache under `id`. Each tile is aligned
-/// to [`PEAK_TILE_COLUMNS`] so smooth scrolling reuses overlapping tiles and computes only newly
-/// exposed columns.
+/// The [`peak_range`] tiles covering `slice` for the `part` (channel and frames) of the sample the
+/// project names `name` (`buf`, at the session's `revision` of it), kept in a bounded LRU cache
+/// under `id`. Each tile is aligned to [`PEAK_TILE_COLUMNS`] so smooth scrolling reuses overlapping
+/// tiles and computes only newly exposed columns.
 pub(crate) fn kept_peak_tiles(
     ctx: &egui::Context,
     id: egui::Id,
     (name, revision): (&str, u64),
+    part: (usize, Range<usize>),
     buf: &AudioBuffer,
     slice: PeakSlice,
     capacity: usize,
@@ -141,16 +158,25 @@ pub(crate) fn kept_peak_tiles(
             created
         }
     });
+    let (channel, ref frames) = part;
     let first_tile = slice.start / PEAK_TILE_COLUMNS;
     let last_tile = (slice.end - 1) / PEAK_TILE_COLUMNS;
     let limit = capacity.max(1);
+    let matches = |(n, rev, ch, f_start, f_end, total, mirrored, t): &TileKey, tile: u64| {
+        *rev == revision
+            && *ch == channel
+            && *f_start == frames.start
+            && *f_end == frames.end
+            && *total == slice.total
+            && *mirrored == slice.mirrored
+            && *t == tile
+            && n == name
+    };
     let mut out = Vec::with_capacity((last_tile - first_tile + 1) as usize);
     for tile in first_tile..=last_tile {
         let tile_start = tile * PEAK_TILE_COLUMNS;
         let cached = cache.lock().ok().and_then(|mut guard| {
-            let pos = guard.entries.iter().position(|((n, rev, total, mirrored, t), _)| {
-                *rev == revision && *total == slice.total && *mirrored == slice.mirrored && *t == tile && n == name
-            })?;
+            let pos = guard.entries.iter().position(|(key, _)| matches(key, tile))?;
             let hit = guard.entries.remove(pos);
             let peaks = Arc::clone(&hit.1);
             guard.entries.push(hit);
@@ -160,17 +186,15 @@ pub(crate) fn kept_peak_tiles(
             Some(peaks) => peaks,
             None => {
                 let tile_end = tile_start.saturating_add(PEAK_TILE_COLUMNS).min(slice.total);
-                let peaks = Arc::new(peak_range(buf, slice.total, tile_start, tile_end, slice.mirrored));
+                let peaks = Arc::new(peak_range(buf, part.clone(), slice.total, tile_start, tile_end, slice.mirrored));
                 if let Ok(mut guard) = cache.lock() {
-                    if let Some(pos) = guard.entries.iter().position(|((n, rev, total, mirrored, t), _)| {
-                        *rev == revision && *total == slice.total && *mirrored == slice.mirrored && *t == tile && n == name
-                    }) {
+                    if let Some(pos) = guard.entries.iter().position(|(key, _)| matches(key, tile)) {
                         guard.entries.remove(pos);
                     }
                     while guard.entries.len() >= limit {
                         guard.entries.remove(0);
                     }
-                    guard.entries.push(((name.to_owned(), revision, slice.total, slice.mirrored, tile), Arc::clone(&peaks)));
+                    guard.entries.push(((name.to_owned(), revision, channel, frames.start, frames.end, slice.total, slice.mirrored, tile), Arc::clone(&peaks)));
                 }
                 peaks
             }
@@ -598,7 +622,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, buf
     let secs = seconds(buf).max(1e-3);
     let width = ui.available_width().max(1.0);
     let sample = (well.file, app.session.sample_revision(well.file));
-    let peaks = kept_peaks(ui.ctx(), ui.scope_id().with((well.key.as_str(), "peaks")), sample, buf, width as usize);
+    let peaks = kept_peaks(ui.ctx(), ui.scope_id().with((well.key.as_str(), "peaks")), sample, (0, 0..buf.frames()), buf, width as usize);
     let at = |share: f64| Tick::from_seconds_f64(share.clamp(0.0, 1.0) * secs);
     // What the trim leaves out is shaded at either end; what plays shows clear.
     let trimmed = well.trim.into_iter().flat_map(|(from, to)| [(0.0, f64::from(from)), (f64::from(to), 1.0)]).filter(|(from, to)| from < to);
@@ -949,15 +973,15 @@ fn peak_range_maps_late_columns_without_u64_overflow() {
     let sound = (0..frames).map(|i| if i >= 900 { 0.75 } else { 0.1 }).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
 
-    let tail = peak_range(&buf, total_columns, total_columns - 4, total_columns, false);
+    let tail = peak_range(&buf, (0, 0..frames), total_columns, total_columns - 4, total_columns, false);
     assert_eq!(tail.len(), 4);
     assert!(tail.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "expected tail amplitude: {tail:?}");
 
-    let head_reversed = peak_range(&buf, total_columns, 0, 4, true);
+    let head_reversed = peak_range(&buf, (0, 0..frames), total_columns, 0, 4, true);
     assert_eq!(head_reversed.len(), 4);
     assert!(head_reversed.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "reversed head should map to tail: {head_reversed:?}");
 
-    let tail_reversed = peak_range(&buf, total_columns, total_columns - 4, total_columns, true);
+    let tail_reversed = peak_range(&buf, (0, 0..frames), total_columns, total_columns - 4, total_columns, true);
     assert_eq!(tail_reversed.len(), 4);
     assert!(tail_reversed.iter().all(|&(_, hi)| (hi - 0.1).abs() < 1e-6), "reversed tail should map to head: {tail_reversed:?}");
 }
