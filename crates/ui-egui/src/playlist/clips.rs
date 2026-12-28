@@ -139,6 +139,8 @@ pub(super) struct ClipLaneData<'a> {
     project: &'a Project,
     revision: u64,
     track: usize,
+    /// Scroll-independent horizontal zoom, in points per tick.
+    ppt: f64,
     shown: Vec<Shown>,
     lines: Vec<Curve>,
     /// The strip's tool: under the pencil an automation clip is drawn in.
@@ -282,7 +284,8 @@ impl ClipLaneData<'_> {
                 }
                 None => (ticks, ticks, clip.audio.reversed, (lead(clip, ticks), clip.len as f32)),
             };
-            let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2((drawn * ppt).max(1.0), picture.height()));
+            let logical_width = (f64::from(drawn) * self.ppt).max(1.0);
+            let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2(logical_width as f32, picture.height()));
             // (One that starts past the end of the sample plays none of it, either way round. One
             // that goes round a loop can have had its first pass trimmed off.)
             if looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0) {
@@ -294,7 +297,7 @@ impl ClipLaneData<'_> {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
                     if inner.width() > MAX_COLUMNS as f32 {
                         cx.clipped(played, |cx| {
-                            if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, mirrored)
+                            if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, logical_width, mirrored)
                                 && let Some(tiles) = sample.slice_tiles(cx.painter.ctx(), self.project, slice)
                             {
                                 plots::waveform_slice(cx, inner, slice, &tiles);
@@ -377,7 +380,14 @@ pub(super) fn by_track(project: &Project, tracks: usize) -> Vec<Vec<usize>> {
 /// and "(frozen)" suffixes, in its own colour, faint when it or its track is muted; an audio clip
 /// with its sample and its handles; an automation clip with its curve, from where the clip's
 /// trim puts the curve's start on the song's axis.
-pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Project, revision: u64, track: usize, indices: &[usize]) -> ClipLaneData<'a> {
+pub(super) fn lane_data<'a>(
+    session: &loopcraft_engine::Session,
+    project: &'a Project,
+    revision: u64,
+    track: usize,
+    indices: &[usize],
+    ppt: f64,
+) -> ClipLaneData<'a> {
     // A muted group mutes its tracks, unless a solo of the track holds.
     let track_muted = !project.track_audible(track);
     // A folded group's tracks show no clips.
@@ -412,7 +422,7 @@ pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Pr
         }
     }
     let tool = session.view.arrange.tool;
-    ClipLaneData { project, revision, track, shown, lines, tool, crossings }
+    ClipLaneData { project, revision, track, ppt, shown, lines, tool, crossings }
 }
 
 /// Where automation clip `clip` puts its curve's start on the lane's axis: the clip's start less
@@ -1909,7 +1919,7 @@ fn playlist_curves_sample_only_requested_placements_and_follow_their_trim() {
         |start| Clip { track: 0, start, len: 96, offset: 12, source: ClipSource::Automation { index: 0 }, muted: false, group: 0, audio: Default::default() };
     let curve = AutomationClip { points: vec![AutoPoint::at(0, 0.2), AutoPoint::at(120, 0.8)], ..AutomationClip::default() };
     let project = Project { clips: vec![placement(960), placement(24)], automation: vec![curve], ..Project::default() };
-    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1]);
+    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1], 1.0);
     let sampled = || lane.lines.iter().filter(|curve| curve.line.get().is_some()).count();
     assert!(lane.hint_of(ClipId(0)).is_some());
     assert_eq!(sampled(), 0);

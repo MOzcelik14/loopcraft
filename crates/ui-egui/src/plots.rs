@@ -205,10 +205,11 @@ pub(crate) fn kept_peak_tiles(
 }
 
 /// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
-/// Uses `f64` so offsets past `f32`'s exact integer limit (`2^24`) stay exact.
-pub(crate) fn visible_slice(clip_x: egui::Rangef, rect: Rect, mirrored: bool) -> Option<PeakSlice> {
+/// Takes the scroll-independent logical `width` in `f64` so panning does not change `total` via
+/// `f32` rounding of `rect.right() - rect.left()`, and computes offsets in `f64` so columns past
+/// `f32`'s exact integer limit (`2^24`) stay exact.
+pub(crate) fn visible_slice(clip_x: egui::Rangef, rect: Rect, width: f64, mirrored: bool) -> Option<PeakSlice> {
     let seen = clip_x.expand(1.0).intersection(rect.x_range());
-    let width = f64::from(rect.right()) - f64::from(rect.left());
     if seen.min >= seen.max || !(width.is_finite() && width > 0.0) {
         return None;
     }
@@ -955,13 +956,33 @@ fn waveform_slice_columns_stay_one_point_apart_past_f32_integer_limit() {
     // A clip whose start lies 20 million points left of the viewport (past f32's 2^24 exact-integer limit).
     let rect = Rect::from_min_max(pos2(-20_000_000.0, 0.0), pos2(5_000_000.0, 40.0));
     let clip_x = egui::Rangef::new(100.0, 200.0);
-    let slice = visible_slice(clip_x, rect, false).expect("visible slice");
+    let slice = visible_slice(clip_x, rect, 25_000_000.0, false).expect("visible slice");
     assert!(slice.start > 16_777_216, "start {} must exceed f32's exact integer limit", slice.start);
     let xs: Vec<f32> = (slice.start..slice.end).map(|col| slice_column_x(rect, col)).collect();
     assert!(xs.len() >= 100);
     for pair in xs.windows(2) {
         assert_eq!(pair[1] - pair[0], 1.0, "adjacent columns collapsed or gapped: {pair:?}");
     }
+}
+
+#[test]
+fn visible_slice_keeps_total_stable_while_panning() {
+    // 200 s at 120 BPM (38,400 ticks) at a fractional zoom where `rect.right() - rect.left()` in f32
+    // can flip across an integer boundary while panning from tick 4,100 to 4,106.
+    let drawn = 38_400.0f64;
+    let ppt = 0.165f64;
+    let logical_width = drawn * ppt;
+    let expected_total = logical_width.ceil() as u64;
+    let lane_origin = 180.3f64;
+    let clip_x = egui::Rangef::new(lane_origin as f32, (lane_origin + 1200.0) as f32);
+    let mut totals = Vec::new();
+    for tick in 4_100..=4_106 {
+        let left = (lane_origin - f64::from(tick) * ppt) as f32;
+        let rect = Rect::from_min_size(pos2(left, 0.0), egui::vec2(logical_width as f32, 40.0));
+        let slice = visible_slice(clip_x, rect, logical_width, false).expect("visible slice");
+        totals.push(slice.total);
+    }
+    assert!(totals.iter().all(|&t| t == expected_total), "tile key total must not drift while panning: {totals:?}");
 }
 
 #[test]
