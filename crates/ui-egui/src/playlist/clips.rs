@@ -259,14 +259,18 @@ impl ClipLaneData<'_> {
             let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2((drawn * ppt).max(1.0), picture.height()));
             // (One that starts past the end of the sample plays none of it, either way round. One
             // that goes round a loop can have had its first pass trimmed off.)
-            if (looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0))
-                && let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width())
-            {
+            if looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0) {
                 if let Some(looping) = looping {
-                    plots::waveform_along(cx, picture, &peaks, |x| looping.at(looping.along(self.project, f64::from(x / ppt))));
+                    if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
+                        plots::waveform_along(cx, picture, &peaks, |x| looping.at(looping.along(self.project, f64::from(x / ppt))));
+                    }
                 } else {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
-                    cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
+                    if inner.width() > MAX_COLUMNS as f32 {
+                        cx.clipped(played, |cx| plots::waveform_visible(cx, inner, &sample.buffer, mirrored));
+                    } else if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
+                        cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
+                    }
                 }
             }
         }
@@ -1528,6 +1532,28 @@ mod reversed_tests {
             }
         }
         assert!(crate::plots::peak_columns(&AudioBuffer { sample_rate: 9600, channels: vec![Vec::new()] }, 10).is_empty());
+    }
+
+    #[test]
+    fn zoomed_waveform_slice_stays_aligned_past_max_columns() {
+        // Sound only in the last quarter of a long buffer, zoomed well beyond MAX_COLUMNS (4,096).
+        let frames = 100_000usize;
+        let total_columns = MAX_COLUMNS * 5;
+        let sound = (0..frames).map(|i| if i >= frames * 3 / 4 { 0.5 } else { 0.0 }).collect();
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
+
+        // Unmirrored: the early slice is silent; the slice past MAX_COLUMNS in the final quarter is loud.
+        let early = crate::plots::peak_range(&buf, total_columns, 0, 1000, false);
+        let late = crate::plots::peak_range(&buf, total_columns, total_columns - 1000, total_columns, false);
+        assert_eq!((early.len(), late.len()), (1000, 1000));
+        assert!(early.iter().all(|&(_, hi)| hi == 0.0), "early slice must stay silent when zoomed in");
+        assert!(late.iter().all(|&(_, hi)| hi > 0.4), "late slice past MAX_COLUMNS must carry the tail audio");
+
+        // Mirrored (reversed playback): the audio moves to the start of the zoomed clip.
+        let rev_early = crate::plots::peak_range(&buf, total_columns, 0, 1000, true);
+        let rev_late = crate::plots::peak_range(&buf, total_columns, total_columns - 1000, total_columns, true);
+        assert!(rev_early.iter().all(|&(_, hi)| hi > 0.4), "reversed early slice must carry the tail audio");
+        assert!(rev_late.iter().all(|&(_, hi)| hi == 0.0), "reversed late slice must be silent");
     }
 
     #[test]

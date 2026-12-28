@@ -51,15 +51,31 @@ const NEAR: f64 = 1.007_246;
 /// The lowest and highest sample of `buf`'s first channel in each of `columns` equal columns: the min/max picture of a
 /// waveform, one column a point.
 pub(crate) fn peak_columns(buf: &AudioBuffer, columns: usize) -> Vec<(f32, f32)> {
+    let columns = columns.max(1);
+    peak_range(buf, columns, 0, columns, false)
+}
+
+/// The min/max peak pairs for display columns `start_col..end_col` of a waveform spanning
+/// `total_columns` points across `buf`'s first channel. When `mirrored` is set, column `0` reads
+/// the end of the sample so reversed playback aligns left-to-right.
+pub(crate) fn peak_range(buf: &AudioBuffer, total_columns: usize, start_col: usize, end_col: usize, mirrored: bool) -> Vec<(f32, f32)> {
     let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
-    if samples.is_empty() {
+    let total = total_columns.max(1);
+    let end = end_col.min(total);
+    if samples.is_empty() || start_col >= end {
         return Vec::new();
     }
-    let columns = columns.max(1);
     // The columns share the whole sample out: of one with fewer samples than columns, each shows the sample it lies on.
-    let edge = |i: usize| (i as u64 * samples.len() as u64 / columns as u64) as usize;
+    let edge = |i: usize| (i as u64 * samples.len() as u64 / total as u64) as usize;
     let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-    (0..columns).map(|i| column(samples.get(edge(i)..edge(i + 1).max(edge(i) + 1)).unwrap_or_default())).collect()
+    (start_col..end)
+        .map(|col| {
+            let i = if mirrored { total - 1 - col } else { col };
+            let from = edge(i);
+            let to = edge(i + 1).max(from + 1);
+            column(samples.get(from..to).unwrap_or_default())
+        })
+        .collect()
 }
 
 /// The [`peak_columns`] of the sample the project names `name` (`buf`, at the session's `revision` of it), kept in the
@@ -79,6 +95,23 @@ pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32
         let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };
         seen.contains(px).then(|| line(px, *peak))
     }));
+}
+
+/// Paints only the visible slice of `buf`'s waveform across `rect`, computing one min/max column
+/// per on-screen point directly from the sample range in view. Used when `rect` is wider than the
+/// cached peak table so zoomed-in clips stay detailed across their entire length instead of
+/// compressing into the first `MAX_COLUMNS` points.
+pub(crate) fn waveform_visible(cx: &ContentPainterCx<'_>, rect: Rect, buf: &AudioBuffer, mirrored: bool) {
+    let seen = cx.painter.clip_rect().x_range().expand(1.0).intersection(rect.x_range());
+    if seen.min >= seen.max || rect.width() <= 0.0 {
+        return;
+    }
+    let total = (rect.width().ceil() as usize).max(1);
+    let start = ((seen.min - rect.left()).floor().max(0.0) as usize).min(total);
+    let end = ((seen.max - rect.left()).ceil().max(0.0) as usize).min(total);
+    let peaks = peak_range(buf, total, start, end, mirrored);
+    let line = column(cx, rect);
+    cx.painter.extend(peaks.into_iter().enumerate().map(|(i, peak)| line(rect.left() + (start + i) as f32, peak)));
 }
 
 /// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
