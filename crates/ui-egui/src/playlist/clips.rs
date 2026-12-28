@@ -97,11 +97,8 @@ impl Sample {
 
     fn slice_peaks(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Arc<Vec<(f32, f32)>>> {
         let name = project.channels.get(self.channel)?.plugin.sample.as_str();
-        let mut slot = DefaultHasher::new();
-        (name, slice).hash(&mut slot);
-        let slot = slot.finish() % WAVE_SLOTS;
-        let id = egui::Id::unique("playlist.waveform.slice").with(slot);
-        Some(plots::kept_peak_range(ctx, id, (name, self.revision), &self.buffer, slice))
+        let id = egui::Id::unique("playlist.waveform.slice");
+        Some(plots::kept_peak_range(ctx, id, (name, self.revision), &self.buffer, slice, WAVE_SLOTS as usize))
     }
 }
 
@@ -1967,8 +1964,28 @@ fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
     let after_redraws = read(&rig, slice);
     assert!(Arc::ptr_eq(&first, &after_redraws), "repeated redraws at fixed zoom and scroll must reuse visible peaks");
 
-    let shifted = plots::PeakSlice { start: slice.start + 100, end: slice.end + 100, ..slice };
-    assert!(!Arc::ptr_eq(&first, &read(&rig, shifted)), "a different visible interval must not reuse the previous slice");
+    // Two distinct slices that collide modulo WAVE_SLOTS must both remain cached across redraws.
+    let slot = |s: plots::PeakSlice| {
+        let mut h = DefaultHasher::new();
+        ("long", s).hash(&mut h);
+        h.finish() % WAVE_SLOTS
+    };
+    let colliding = (1u64..10_000)
+        .map(|shift| plots::PeakSlice { start: slice.start + shift, end: slice.end + shift, ..slice })
+        .find(|&s| slot(s) == slot(slice))
+        .expect("a colliding slice exists within WAVE_SLOTS steps");
+    let second = read(&rig, colliding);
+    assert!(!Arc::ptr_eq(&first, &second), "a different visible interval must not reuse the previous slice");
+    rig.frames(2);
+    assert!(Arc::ptr_eq(&first, &read(&rig, slice)), "colliding slice must not evict the first active slice");
+    assert!(Arc::ptr_eq(&second, &read(&rig, colliding)), "colliding slice must itself be reused across redraws");
+
+    // Bounded eviction: filling past WAVE_SLOTS evicts the least-recently-used entry.
+    for i in 0..WAVE_SLOTS {
+        let other = plots::PeakSlice { start: i, end: i + 10, ..slice };
+        let _ = read(&rig, other);
+    }
+    assert!(!Arc::ptr_eq(&first, &read(&rig, slice)), "filling past WAVE_SLOTS must evict older entries");
 
     rig.h.state_mut().session.add_sample("long", audio(0.75));
     rig.frames(1);

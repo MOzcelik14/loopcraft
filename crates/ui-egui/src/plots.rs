@@ -9,7 +9,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use craft::audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotInk, PlotKind, PlotNode, ResponsePlot};
 use craft::behavior::Mixed;
@@ -96,12 +96,56 @@ pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&
     derived(ctx, id, &(name, revision, columns), || peak_columns(buf, columns))
 }
 
+type SliceKey = (String, u64, PeakSlice);
+
+/// Bounded LRU cache of visible waveform slices stored in egui context temp data.
+/// Keeps distinct active slices in separate entries (avoiding hash-slot thrashing) while
+/// evicting the least-recently-used entry once `capacity` is reached.
+#[derive(Default)]
+struct SliceCache {
+    entries: Vec<(SliceKey, Arc<Vec<(f32, f32)>>)>,
+}
+
 /// The [`peak_range`] of `slice` for the sample the project names `name` (`buf`, at the session's
-/// `revision` of it), kept in the framework's derived store under `id`: recomputed only when the
-/// sample, revision, or visible slice changes.
-pub(crate) fn kept_peak_range(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, slice: PeakSlice) -> Arc<Vec<(f32, f32)>> {
-    let key = ((name, revision), (slice.total, slice.start, slice.end, slice.mirrored));
-    derived(ctx, id, &key, || peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored))
+/// `revision` of it), kept in a bounded LRU cache under `id`: recomputed only when the sample,
+/// revision, or visible slice changes, without hash-slot collisions evicting active clips.
+pub(crate) fn kept_peak_range(
+    ctx: &egui::Context,
+    id: egui::Id,
+    (name, revision): (&str, u64),
+    buf: &AudioBuffer,
+    slice: PeakSlice,
+    capacity: usize,
+) -> Arc<Vec<(f32, f32)>> {
+    let cache: Arc<Mutex<SliceCache>> = ctx.data_mut(|d| {
+        if let Some(existing) = d.get_temp::<Arc<Mutex<SliceCache>>>(id) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(SliceCache::default()));
+            d.insert_temp(id, Arc::clone(&created));
+            created
+        }
+    });
+    if let Ok(mut guard) = cache.lock()
+        && let Some(pos) = guard.entries.iter().position(|((n, rev, s), _)| *rev == revision && *s == slice && n == name)
+    {
+        let hit = guard.entries.remove(pos);
+        let peaks = Arc::clone(&hit.1);
+        guard.entries.push(hit);
+        return peaks;
+    }
+    let peaks = Arc::new(peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.entries.iter().position(|((n, rev, s), _)| *rev == revision && *s == slice && n == name) {
+            guard.entries.remove(pos);
+        }
+        let limit = capacity.max(1);
+        while guard.entries.len() >= limit {
+            guard.entries.remove(0);
+        }
+        guard.entries.push(((name.to_owned(), revision, slice), Arc::clone(&peaks)));
+    }
+    peaks
 }
 
 /// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
