@@ -100,7 +100,8 @@ pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&
 /// `revision` of it), kept in the framework's derived store under `id`: recomputed only when the
 /// sample, revision, or visible slice changes.
 pub(crate) fn kept_peak_range(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, slice: PeakSlice) -> Arc<Vec<(f32, f32)>> {
-    derived(ctx, id, &(name, revision, slice), || peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored))
+    let key = ((name, revision), (slice.total, slice.start, slice.end, slice.mirrored));
+    derived(ctx, id, &key, || peak_range(buf, slice.total, slice.start, slice.end, slice.mirrored))
 }
 
 /// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
