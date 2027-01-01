@@ -284,7 +284,15 @@ impl ClipLaneData<'_> {
                 }
                 None => (ticks, ticks, clip.audio.reversed, (lead(clip, ticks), clip.len as f32)),
             };
-            let logical_width = (f64::from(drawn) * self.ppt).max(1.0);
+            // Use the target f64 zoom when steady (so panning never jitters the cutoff or
+            // `slice.total` via f32 rounding of `picture.width()`), and follow the frame's eased
+            // zoom while a zoom animation is still moving clip edges toward the target.
+            let frame_ppt = f64::from(ppt);
+            let target_ppt = self.ppt;
+            let tol = (picture.left().abs().max(picture.right().abs()).max(1.0) as f64 * f64::from(f32::EPSILON) * 4.0) / clip.len.max(1) as f64;
+            let stable_ppt =
+                if target_ppt.is_finite() && target_ppt > 0.0 && (frame_ppt - target_ppt).abs() <= tol.max(target_ppt * 1e-5) { target_ppt } else { frame_ppt };
+            let logical_width = (f64::from(drawn) * stable_ppt).max(1.0);
             let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2(logical_width as f32, picture.height()));
             // (One that starts past the end of the sample plays none of it, either way round. One
             // that goes round a loop can have had its first pass trimmed off.)
@@ -295,7 +303,7 @@ impl ClipLaneData<'_> {
                     }
                 } else {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
-                    if inner.width() > MAX_COLUMNS as f32 {
+                    if logical_width > MAX_COLUMNS as f64 {
                         cx.clipped(played, |cx| {
                             if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, logical_width, mirrored)
                                 && let Some(tiles) = sample.slice_tiles(cx.painter.ctx(), self.project, slice)
