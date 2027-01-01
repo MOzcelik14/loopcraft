@@ -489,36 +489,8 @@ pub(crate) mod tests {
 
     #[test]
     fn an_installed_plugins_window_makes_an_automation_clip_of_a_parameter_picked_there() {
-        use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
         use loopcraft_project::{ClipSource, Target};
-        /// A plugin of more parameters than a menu has room for (from 100 on), the second of
-        /// which automation cannot drive.
-        struct Knobs;
-        impl hosted::Plugin for Knobs {
-            fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
-            fn params(&self) -> Vec<Param> {
-                let param = |id, name: &str, automatable| Param {
-                    id,
-                    name: name.into(),
-                    min: 0.0,
-                    max: 10.0,
-                    default: 2.5,
-                    normal_default: 0.25,
-                    steps: 0,
-                    automatable,
-                };
-                let more = (100..160).map(|id| param(id, "Knob", true));
-                [param(3, "Cutoff", true), param(8, "Meter", false), param(12, "Drive", true)].into_iter().chain(more).collect()
-            }
-        }
-        struct Stand;
-        impl Loader for Stand {
-            fn load(&self, _: &loopcraft_project::Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
-                Ok(Box::new(Knobs))
-            }
-        }
-        // The only test of this process that loads plugins: the others see none loaded, as before.
-        hosted::set_loader(Box::new(Stand));
+        crate::rig::load_plugins();
         installed();
         let mut rig = rig();
         rig.run("plugin.addInstalled", json!({"plugin": 0}));

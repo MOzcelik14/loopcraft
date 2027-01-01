@@ -4564,6 +4564,7 @@ name = "loopcraft-automation"
 version = "0.1.1"
 dependencies = [
  "craft-automation",
+ "craft-mcp",
  "loopcraft-engine",
  "serde_json",
 ]
@@ -4603,6 +4604,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4649,6 +4651,7 @@ version = "0.1.1"
 dependencies = [
  "craft",
  "craft-fonts-build",
+ "craft-mcp",
  "craft-midi",
  "craft-update",
  "eframe",
@@ -4656,6 +4659,7 @@ dependencies = [
  "egui_kittest",
  "loopcraft-audio",
  "loopcraft-audiofile",
+ "loopcraft-automation",
  "loopcraft-dsp",
  "loopcraft-engine",
  "loopcraft-midi",

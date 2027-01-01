@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 mod bars;
 mod curve;
 pub mod hosted;
+mod newer;
 pub mod perform;
 mod plugins;
 mod sanitise;
@@ -19,7 +20,7 @@ pub use bars::{Bars, Section};
 pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RANGE, LFO_BEATS, LFO_HZ_RANGE, Lfo, LfoShape, MAX_STEPS, simplify};
 pub use hosted::{Format, Hosted};
 pub use plugins::{
-    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
+    LEFT_OUT, ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
     freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, piano, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
@@ -387,6 +388,47 @@ pub struct AudioProps {
     /// differ when part of that step already fit in the placement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_tail: Option<(Tick, Tick)>,
+    /// The play a trimmed reversed clip is a part of. Absent in older files, and where the clip
+    /// plays the same without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untrimmed: Option<Untrimmed>,
+}
+
+/// The whole backwards play of a reversed clip, before its edges were trimmed: its length says how
+/// far into the sample it starts, and its start which tempo and sampler settings it keeps. They are
+/// read off the song there, so an edit of the song under the part cut off still counts, and so does
+/// moving the clip to where the tempo or the automation before it differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Untrimmed {
+    /// The ticks from its start to the clip's; negative where the clip starts first.
+    pub lead: f64,
+    /// Its length in ticks; negative where the clip starts first and is silent before it starts.
+    pub len: f64,
+}
+
+impl Untrimmed {
+    pub fn in_range(&self) -> bool {
+        let limit = f64::from(MAX_TICK);
+        self.lead.abs() <= limit && self.len.abs() <= limit
+    }
+
+    /// With both ends in the range a file keeps, as a clip's own ticks stop at its end.
+    pub fn clamped(self) -> Self {
+        let limit = f64::from(MAX_TICK);
+        Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(-limit, limit) }
+    }
+
+    /// The whole play of the part that starts `by` ticks later.
+    pub fn after(self, by: Tick) -> Self {
+        Self { lead: self.lead + f64::from(by), ..self }.clamped()
+    }
+
+    /// It from the clip's start on, where that comes first.
+    pub fn from_clip(self) -> Self {
+        let early = (-self.lead).max(0.0);
+        Self { lead: self.lead + early, len: self.len + early }
+    }
 }
 
 impl Default for AudioProps {
@@ -409,6 +451,7 @@ impl Default for AudioProps {
             frozen: 0,
             automation_trimmed: None,
             automation_tail: None,
+            untrimmed: None,
         }
     }
 }
@@ -778,28 +821,68 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
-        use plugins::envelope_controller as ev;
-        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
-        if was == now {
+        if self.channels.iter().map(|ch| ch.id).eq(was.iter().copied()) {
             return;
         }
+        // The first row of each id.
+        let mut now = std::collections::HashMap::new();
+        for (row, ch) in self.channels.iter().enumerate() {
+            now.entry(ch.id).or_insert(row);
+        }
+        self.follow_rows(&was.iter().map(|id| now.get(id).copied()).collect::<Vec<_>>());
+    }
+
+    /// [`Project::follow_channels`], given the row each row of the rack is at now (`None`: its
+    /// channel is gone).
+    fn follow_rows(&mut self, now: &[Option<usize>]) {
+        use plugins::envelope_controller as ev;
         // A channel number as it was, as it is now; `None` for one that named no channel.
         let follow = |number: f32| {
             let number = number.round();
-            let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
-            Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
+            let row = (number >= 1.0).then(|| now.get(number as usize - 1)).flatten()?;
+            Some(row.map_or(0.0, |at| (at + 1) as f32))
         };
+        self.follow_channel_numbers(ev::CHANNEL, follow, |clip, scale| Self::follow_curve(clip, scale, follow));
+    }
+
+    /// Follow the ascending original rack rows being removed. Each step contains the
+    /// ascending rows removed for one ID, relative to the rack after the earlier steps.
+    pub fn follow_removed_channels<'a>(&mut self, rows: &[usize], steps: impl Iterator<Item = &'a [usize]> + Clone) {
+        let original_len = self.channels.len() + rows.len();
+        let follow = |number| Self::after_channel_delete(number, original_len, rows);
+        self.follow_channel_numbers(envelope_controller::CHANNEL, follow, |clip, scale| {
+            // The range may widen at each deletion. Replay those remaps on the curve alone.
+            let mut len = original_len;
+            for removed in steps.clone() {
+                Self::follow_curve(clip, scale, |number| Self::after_channel_delete(number, len, removed));
+                len -= removed.len();
+            }
+        });
+    }
+
+    fn after_channel_delete(number: f32, len: usize, rows: &[usize]) -> Option<f32> {
+        let row = number.round() as usize;
+        if row == 0 || row > len {
+            return None;
+        }
+        Some(match rows.binary_search(&(row - 1)) {
+            Ok(_) => 0.0,
+            Err(before) => (row - before) as f32,
+        })
+    }
+
+    fn follow_channel_numbers(&mut self, channel: usize, follow: impl Fn(f32) -> Option<f32>, mut remap: impl FnMut(&mut AutomationClip, Scale)) {
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
-            if let Some(moved) = follow(plugin.get(ev::CHANNEL)) {
-                plugin.set(ev::CHANNEL, moved);
+            if let Some(moved) = follow(plugin.get(channel)) {
+                plugin.set(channel, moved);
             }
         }
         // The points of an automation clip of the number follow their channels the same way
         // (an LFO on it, or a controller linked to it, goes by the rack's rows).
         let chosen = |target: &Target| match *target {
             Target::EffectParam { insert, slot, param } => {
-                param == ev::CHANNEL && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
+                param == channel && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
             }
             _ => false,
         };
@@ -808,23 +891,27 @@ impl Project {
             let Some(clip) = self.automation.get(i) else { continue };
             let Some(scale) = self.automation_scale(&clip.target) else { continue };
             let Some(clip) = self.automation.get_mut(i) else { continue };
-            let range = clip.output_range();
-            let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
-            if range.min == range.max {
-                clip.min = moved_level(range.min);
-                clip.max = clip.min;
-                continue;
-            }
-            // A channel can move outside the clip's range. Widen it just enough for the
-            // new point levels, keeping the direction of an inverted clip.
-            let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
-            let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
-            let updated = clip.output_range();
-            for (point, moved) in clip.points.iter_mut().zip(levels) {
-                if updated.units(point.value) != moved {
-                    point.value = updated.level(moved);
-                }
+            remap(clip, scale);
+        }
+    }
+
+    fn follow_curve(clip: &mut AutomationClip, scale: Scale, follow: impl Fn(f32) -> Option<f32>) {
+        let range = clip.output_range();
+        let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
+        if range.min == range.max {
+            clip.min = moved_level(range.min);
+            clip.max = clip.min;
+            return;
+        }
+        // A channel can move outside the clip's range. Widen it just enough for the
+        // new point levels, keeping the direction of an inverted clip.
+        let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
+        let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
+        let updated = clip.output_range();
+        for (point, moved) in clip.points.iter_mut().zip(levels) {
+            if updated.units(point.value) != moved {
+                point.value = updated.level(moved);
             }
         }
     }
@@ -932,6 +1019,26 @@ impl Project {
 impl Clip {
     pub fn end(&self) -> Tick {
         self.start.saturating_add(self.len)
+    }
+
+    /// Whether the clip is audio that plays backwards.
+    pub fn plays_backwards(&self) -> bool {
+        self.audio.reversed && matches!(self.source, ClipSource::Audio { .. })
+    }
+
+    /// What a reversed clip plays a part of: all of its own play, unless it was trimmed.
+    pub fn untrimmed(&self) -> Untrimmed {
+        self.audio.untrimmed.unwrap_or(Untrimmed { lead: 0.0, len: f64::from(self.len) })
+    }
+
+    /// The offset and the untrimmed play of what the clip plays from `by` ticks after its start.
+    /// shortcut: a reversed clip without an untrimmed play is taken as if it played forwards; only a
+    /// recorded performance asks that, where a take began in the middle of one.
+    pub fn source_after(&self, by: Tick) -> (Tick, Option<Untrimmed>) {
+        match self.audio.untrimmed.filter(|_| self.plays_backwards()) {
+            Some(whole) => (self.offset, Some(whole.after(by))),
+            None => (self.offset.saturating_add(by).min(MAX_TICK), None),
+        }
     }
 
     /// Where the automatically added part of a final step yields to other clips.
@@ -1146,6 +1253,9 @@ pub struct Insert {
     pub muted: bool,
     pub solo: bool,
     pub effects: Vec<EffectSlot>,
+    /// The whole effect chain is left out of the render (the track sounds dry); each slot keeps
+    /// its own [`EffectSlot::enabled`] for when the chain is back.
+    pub bypass: bool,
     /// Whether the insert feeds the master (ignored on the master itself).
     pub to_master: bool,
     pub sends: Vec<Send>,
@@ -1153,7 +1263,7 @@ pub struct Insert {
 
 impl PartialEq for Insert {
     fn eq(&self, other: &Self) -> bool {
-        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends } = self;
+        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, bypass, to_master, sends } = self;
         (name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends)
             == (
                 &other.name,
@@ -1169,6 +1279,7 @@ impl PartialEq for Insert {
                 &other.to_master,
                 &other.sends,
             )
+            && *bypass == other.bypass
     }
 }
 
@@ -1186,6 +1297,7 @@ impl Default for Insert {
             muted: false,
             solo: false,
             effects: Vec::new(),
+            bypass: false,
             to_master: true,
             sends: Vec::new(),
         }
@@ -1228,6 +1340,10 @@ pub struct Project {
     /// The file format the project was written in ([`VERSION`]); 0 for a file from before it was kept.
     #[serde(default)]
     pub version: u32,
+    /// `Some` for a file [`Project::from_json`] could read only in part, as a later LoopCraft wrote
+    /// it: what it says about that beyond what [`Project::sanitise`] says, which also clears it.
+    #[serde(skip)]
+    pub read_in_part: Option<Vec<String>>,
     pub title: String,
     pub tempo: f32,
     /// 0..1: how late every second sixteenth plays (1 = a full triplet shuffle).
@@ -1283,6 +1399,7 @@ impl Default for Project {
     fn default() -> Self {
         let mut p = Project {
             version: VERSION,
+            read_in_part: None,
             title: String::new(),
             tempo: 130.0,
             swing: 0.0,
@@ -1366,8 +1483,12 @@ impl Project {
 
     /// Where the song ends: at its first end marker, else at the end of the last playlist clip.
     pub fn song_len(&self) -> Tick {
-        let ends_at = self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min();
-        ends_at.unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+        self.end_marker().unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+    }
+
+    /// Where the song's first end marker stops it, if it has one.
+    pub fn end_marker(&self) -> Option<Tick> {
+        self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min()
     }
 
     /// The region (start, end) the loop marker ahead of `tick` makes playback go round: from the

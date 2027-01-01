@@ -13,7 +13,7 @@ use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::open::{OpenRequest, request_open};
 use egui::Ui;
-use loopcraft_engine::{COMMANDS, Command, LINKS, prefs};
+use loopcraft_engine::{COMMANDS, Command, LINKS, Session, prefs};
 use loopcraft_project::PluginKind;
 use serde_json::json;
 
@@ -58,14 +58,13 @@ enum Chosen {
 pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
     let chosen = RefCell::new(Vec::new());
     let files = Env::of(ui).view().shell().caps.contains(Caps::FILE_SYSTEM);
+    let letters = !Env::of(ui).view().os().is_mac();
     {
-        let chosen = &chosen;
+        let (session, chosen) = (&app.session, &chosen);
         let titles = MENUS
             .iter()
             .map(|&(top, key)| {
-                MenuTitle::new(top, move |ui: &mut Ui| menu(ui, top, key, files, chosen))
-                    .automation_key(key)
-                    .hint(format!("Open the {top} menu; Alt+{} opens it from the keyboard", top.chars().next().unwrap_or_default()))
+                MenuTitle::new(top, move |ui: &mut Ui| menu(ui, session, top, key, files, chosen)).automation_key(key).hint(title_hint(top, letters))
             })
             .collect();
         with_env(
@@ -75,7 +74,8 @@ pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
                 env.values.set(pad).set(MenuTitleRole::new(craft::ui::style::TypeRole::Body));
             },
             |ui| {
-                let _ = MenuBar::new("Main menu", titles).show(ui);
+                // In the window on macOS too: LoopCraft puts no menus in the system's menu bar.
+                let _ = MenuBar::new("Main menu", titles).in_view(true).show(ui);
             },
         );
     }
@@ -84,9 +84,18 @@ pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
     }
 }
 
+/// The hint of the menu titled `top`. `letters`: whether Alt and its first letter open it, which
+/// they don't on macOS.
+fn title_hint(top: &str, letters: bool) -> String {
+    match top.chars().next() {
+        Some(letter) if letters => format!("Open the {top} menu; Alt+{letter} opens it from the keyboard"),
+        _ => format!("Open the {top} menu; F10 puts the keyboard on the menus"),
+    }
+}
+
 /// The rows of the menu titled `top` (keyed `key`): its catalog commands in catalog order, the
 /// submenus by the middle part of their menu paths, and the rows the menu adds of its own.
-fn menu(ui: &mut Ui, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Chosen>>) {
+fn menu(ui: &mut Ui, session: &Session, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Chosen>>) {
     let mut subs: Vec<&str> = Vec::new();
     for c in COMMANDS.iter() {
         let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
@@ -95,7 +104,7 @@ fn menu(ui: &mut Ui, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Cho
                 command_row(ui, c, rest);
                 // What was open before sits right under Open.
                 if c.id == "file.open" {
-                    recent(ui, chosen);
+                    recent(ui, session, chosen);
                 }
             }
             Some((sub, _)) if !subs.contains(&sub) => {
@@ -110,10 +119,10 @@ fn menu(ui: &mut Ui, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Cho
                         }
                     }
                     if (top, sub) == ("Tools", "Scripts") {
-                        scripts(ui, files, chosen);
+                        scripts(ui, session, files, chosen);
                     }
                     if (top, sub) == ("File", "New from template") {
-                        templates(ui, chosen);
+                        templates(ui, session, chosen);
                     }
                 });
             }
@@ -161,12 +170,12 @@ fn command_row(ui: &mut Ui, c: &'static Command, label: &str) {
 /// File ▸ Recent (`menu.file.sub.recent`): the projects last opened or saved, newest first
 /// (`menu.file.recent.<n>`) with their folder under the name, or "no longer there" for one whose
 /// file is gone, then Clear list (`menu.file.recent.clear`), disabled as "No recent projects".
-fn recent(ui: &mut Ui, chosen: &RefCell<Vec<Chosen>>) {
+fn recent(ui: &mut Ui, session: &Session, chosen: &RefCell<Vec<Chosen>>) {
     Menu::submenu_row_keyed(ui, "Recent", "menu.file.sub.recent", true, None, |ui, _| {
         let recent = prefs::recent_projects();
         for (n, path) in recent.iter().enumerate() {
             let file = Path::new(path);
-            let there = file.is_file();
+            let there = !session.is_gone(file);
             let name = file.file_name().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
             let detail =
                 if there { file.parent().map_or_else(String::new, |folder| folder.to_string_lossy().into_owned()) } else { "no longer there".to_owned() };
@@ -187,8 +196,8 @@ fn recent(ui: &mut Ui, chosen: &RefCell<Vec<Chosen>>) {
 /// Tools ▸ Scripts, below its commands: the user's scripts (`menu.scripts.run.<name>`), each bound
 /// to its command, so that it shows the script's key and runs as that key does; and, where there is
 /// a file system to show, the folder they are kept in (`menu.scripts.folder`).
-fn scripts(ui: &mut Ui, files: bool, chosen: &RefCell<Vec<Chosen>>) {
-    let names = loopcraft_engine::scripts::names();
+fn scripts(ui: &mut Ui, session: &Session, files: bool, chosen: &RefCell<Vec<Chosen>>) {
+    let names = widgets::listed_once(ui, "menu.scripts", || loopcraft_engine::scripts::names(session.viewer()));
     if !names.is_empty() {
         let _ = Divider::horizontal().show(ui);
     }
@@ -206,8 +215,8 @@ fn scripts(ui: &mut Ui, files: bool, chosen: &RefCell<Vec<Chosen>>) {
 /// File ▸ New from template, below the starters: the user's own templates, read from the templates
 /// folder while the submenu is open, in the order `file.templates` lists them
 /// (`menu.file.template.<n>`). However many there are, the submenu scrolls inside the window.
-fn templates(ui: &mut Ui, chosen: &RefCell<Vec<Chosen>>) {
-    let yours = loopcraft_engine::bounce::templates();
+fn templates(ui: &mut Ui, session: &Session, chosen: &RefCell<Vec<Chosen>>) {
+    let yours = widgets::listed_once(ui, "menu.file.template", || loopcraft_engine::bounce::templates(session.viewer()));
     if !yours.is_empty() {
         let _ = Divider::horizontal().show(ui);
     }
@@ -233,8 +242,10 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, chosen: Chosen) {
         Chosen::AddInstalled(plugin) => drop(app.exec("plugin.addInstalled", json!({"plugin": plugin}))),
         Chosen::ScriptsFolder => match loopcraft_engine::scripts::folder()
             .map_err(|e| e.to_string())
-            .and_then(|folder| std::fs::create_dir_all(&folder).map(|()| folder).map_err(|e| e.to_string()))
-        {
+            // (An agent opens the folder if it is there.)
+            .and_then(
+                |folder| if app.session.grants().is_some() { Ok(folder) } else { std::fs::create_dir_all(&folder).map(|()| folder).map_err(|e| e.to_string()) },
+            ) {
             Ok(folder) => crate::jobs::reveal(app, ui, &folder),
             Err(why) => app.status = why,
         },

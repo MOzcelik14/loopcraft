@@ -114,19 +114,26 @@ fn from_hex(text: &str) -> Option<TUID> {
 
 /// The library inside the bundle at `path` that the system loads: a bundle's binary for this
 /// system, or the file itself (a bare `.vst3` file on Windows).
-fn binary(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_dir() {
-        return Ok(path.to_path_buf());
-    }
+pub(crate) fn module_file(path: &Path) -> PathBuf {
     let name = path.file_stem().unwrap_or_default();
-    let found = if cfg!(windows) {
+    if !path.is_dir() {
+        path.to_path_buf()
+    } else if cfg!(windows) {
         path.join("Contents").join(if cfg!(target_arch = "aarch64") { "arm64-win" } else { "x86_64-win" }).join(path.file_name().unwrap_or_default())
     } else if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
         path.join("Contents").join(format!("{}-linux", std::env::consts::ARCH)).join(name).with_extension("so")
     } else {
+        path.to_path_buf()
+    }
+}
+
+/// [`module_file`], if there is one.
+pub(crate) fn binary(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() && !cfg!(any(windows, target_os = "linux", target_os = "freebsd")) {
         return Err(format!("{}: VST3 plugins load on Windows and Linux", path.display()));
-    };
-    if found.is_file() { Ok(found) } else { Err(format!("{} has no binary for this system", path.display())) }
+    }
+    let found = module_file(path);
+    if !path.is_dir() || found.is_file() { Ok(found) } else { Err(format!("{} has no binary for this system", path.display())) }
 }
 
 impl Module {
@@ -364,6 +371,8 @@ impl IComponentHandlerTrait for Handler {
 struct Stream {
     bytes: RefCell<Vec<u8>>,
     at: Cell<usize>,
+    /// It was handed more than a state may be, which it did not take.
+    full: Cell<bool>,
 }
 
 impl Class for Stream {
@@ -372,7 +381,7 @@ impl Class for Stream {
 
 impl Stream {
     fn of(bytes: Vec<u8>) -> ComWrapper<Stream> {
-        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0) })
+        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0), full: Cell::new(false) })
     }
 }
 
@@ -401,7 +410,11 @@ impl IBStreamTrait for Stream {
         let n = usize::try_from(count).unwrap_or(0);
         let mut bytes = self.bytes.borrow_mut();
         let at = self.at.get().min(bytes.len());
-        if buffer.is_null() || at + n > loopcraft_project::hosted::MAX_STATE {
+        if at + n > loopcraft_project::hosted::MAX_STATE {
+            self.full.set(true);
+            return kInvalidArgument;
+        }
+        if buffer.is_null() {
             return kInvalidArgument;
         }
         // SAFETY: the plugin hands `count` bytes at `buffer`.
@@ -847,6 +860,10 @@ pub struct Instance {
     active: AtomicBool,
     crashed: AtomicU32,
     latency: AtomicU32,
+    /// Its state was too large when last asked for ([`Instance::save`]).
+    too_large: AtomicBool,
+    /// Its component or controller failed to give its state when last asked ([`Instance::save`]).
+    failed: AtomicBool,
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
@@ -933,6 +950,8 @@ impl Instance {
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
+            too_large: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -1114,19 +1133,52 @@ impl Instance {
         Ok(())
     }
 
-    /// Its state as it saves it: the component's, then a separate controller's. Main thread.
+    /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
+    /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
+    /// None too, with `failed` set, where either fails, but for a controller that has no state of
+    /// its own.
     pub fn save(&self) -> Option<Vec<u8>> {
-        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
+        self.too_large.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
+        let failed = || self.failed.store(true, Ordering::Release);
+        // The bytes, or what it answered instead; None where it crashed or gave too much.
+        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Result<Vec<u8>, tresult>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
-            (self.call(|| save(s.as_ptr())).ok()? == kResultOk).then(|| stream.bytes.take())
+            let saved = self.call(|| save(s.as_ptr()));
+            // Also where it crashed after that.
+            if stream.full.get() {
+                self.too_large.store(true, Ordering::Release);
+                return None;
+            }
+            let Ok(saved) = saved else {
+                failed();
+                return None;
+            };
+            Some(if saved == kResultOk { Ok(stream.bytes.take()) } else { Err(saved) })
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
-        let own = state(&|s| unsafe { component.getState(s) })?;
-        let controller = self.controller.as_ref().filter(|_| self.separate);
-        // SAFETY: as above, for the controller.
-        let theirs = controller.and_then(|controller| state(&|s| unsafe { controller.getState(s) })).unwrap_or_default();
+        let own = match state(&|s| unsafe { component.getState(s) })? {
+            Ok(bytes) => bytes,
+            Err(answer) if answer == kNotImplemented => return None,
+            Err(_) => {
+                failed();
+                return None;
+            }
+        };
+        let theirs = match self.controller.as_ref().filter(|_| self.separate) {
+            // SAFETY: as above, for the controller.
+            Some(controller) => match state(&|s| unsafe { controller.getState(s) })? {
+                Ok(bytes) => bytes,
+                Err(answer) if answer == kNotImplemented => Vec::new(),
+                Err(_) => {
+                    failed();
+                    return None;
+                }
+            },
+            None => Vec::new(),
+        };
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&(own.len() as u32).to_le_bytes());
         out.extend(own);
@@ -1567,6 +1619,14 @@ impl Played for Vst3 {
 
     fn save(&mut self) -> Option<Vec<u8>> {
         self.saver().and_then(|read| read())
+    }
+
+    fn too_large(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
+    }
+
+    fn failed(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.failed.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {

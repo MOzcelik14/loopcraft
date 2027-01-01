@@ -26,7 +26,13 @@ uses, which it refers to by path.
 New, Open, Recent, Revert, the demo songs and the templates replace the open project. So do a
 project file dropped on the window (or opened from the [browser](browser.md)) and a backup opened
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
-unless the save was cancelled), **Don't save** or **Cancel**.
+unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
+plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
+with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
+Save writes in place or first asks where. A take still being recorded ends before the question and
+counts as a change, also a note whose key is still down. Edits in the
+[audio editor](audio-editor.md) that are not applied yet count as one too: **Save** applies them, and
+nothing is written for them before that.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
@@ -50,9 +56,22 @@ goes into the user data folder instead, so save early.
   made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
-  removes it. If it is still there at the next start, LoopCraft offers to recover it. Closing that
-  question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
-  Each open window keeps a copy of its own. When several are left, each start offers the newest.
+  removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
+  they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
+  question with Escape keeps the copy, and the next start asks again; **Recover** puts a new copy in its
+  place, and **Discard** deletes it.
+  Each open window keeps a copy of its own, also when two of them recover the same work.
+  Opened with **File ▸ Open…**, a copy is an untitled project: save it under a name of its own.
+  The copy itself stays until the question about it is answered.
+  When several are left, each start offers the newest. A copy that a newer LoopCraft wrote may not be
+  offered, or may stay after **Recover**, so that nothing in it that this version doesn't know is lost.
+  An earlier LoopCraft doesn't offer the copies of this one, nor one of its own that this one has
+  offered: open this one to recover them. What you change in an installed plugin's
+  own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
+  next change to the project. A plugin whose editor was opened and that can't give its settings is asked
+  about once, and **Save** then says that they are not in the file. The copy kept when macOS quits
+  LoopCraft has the last settings the plugin gave. Edits in the audio editor that are not applied yet
+  are in the copy only once LoopCraft closes.
 
 ## Demo songs
 
@@ -92,7 +111,8 @@ They start at the tempo of a new project. The ones with a master chain end in a 
 Maximizer with its ceiling at -1 dB.
 
 **File ▸ Save as template…** asks for a name and keeps the open project as a template of your own,
-in a `templates` folder in the user data folder. Yours are listed under the starters in **File ▸ New
+in a `templates` folder in the user data folder. If you already have a template of that name, it
+asks before replacing it. Yours are listed under the starters in **File ▸ New
 from template**, in alphabetical order, and open untitled as the starters do (unsaved work is asked
 about first). A command opens one with `file.newFromTemplate` and its name (`file.templates` lists
 every template); one of yours with the name of a starter is the one that command opens, and
@@ -218,7 +238,7 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 |---|---|---|
 | Format | WAV, FLAC, MP3, OGG, MIDI | WAV and FLAC hold the sound exactly; MP3 and OGG (Ogg Vorbis, desktop app only) are small copies; MIDI holds the notes |
 | Range | Full song, Pattern, Loop region | The loop region must be set in the playlist first |
-| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
+| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time, with the sound of the channels it plays when it is a Layer: that sound is in the Layer’s file, and a layered channel’s own file holds only its own notes and clips. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
 | Include master | on, off | With Mixer tracks, also write the full mix (normally `00 Master.wav`). Master effects applies to that file alone in this mode |
 | Sample rate | 44.1, 48, 88.2, 96 kHz | MP3: 44.1 or 48 kHz |
 | Bit depth | 16 bit, 24 bit, 32 bit float | FLAC: 16 or 24. MP3 and OGG show **Bitrate** instead: 128, 160, 192, 256 or 320 kbit/s |
@@ -249,13 +269,15 @@ option get none.
 
 A MIDI export takes the range (full song or pattern), **As heard** and **One track** from the
 dialog, and nothing else of it. The song is the playlist as it plays: each pattern clip gives the
-notes that start inside it, once, where it lies; muted clips and muted tracks give nothing.
+notes that start inside it, once, where it lies; muted clips and muted tracks give nothing. An
+end marker ends the file's notes as it ends playback: a note held across it stops there.
 
 | In the project | In the file |
 |---|---|
 | A channel with notes | A track named after it, on a MIDI channel of its own (more than fifteen melodic channels share), with its level and pan (controllers 7 and 10) and a program of the General MIDI family nearest its instrument, so that the file comes back on the same synths |
 | Drum Synth, Drum Machine and Drum Pads channels | MIDI channel 10, each drum on its General MIDI percussion key |
 | Notes | Notes, with velocity and length |
+| Channel volume, pan, modulation and pitch automation | Song only: volume (CC 7), pan (CC 10), modulation (CC 1, for Wavetable LFO depth and String Ensemble vibrato depth) and pitch bend (with RPN 0 bend range when beyond ±2 semitones). Stepped curves keep their exact steps; continuous curves and LFOs are read every 6 ticks (or clip length ÷ 16,384, rounded down, on clips of 114,688 ticks or longer). Stops at the song's end marker. When several exported channels share a MIDI channel (such as drums on channel 10), differing controller or pitch curves are omitted and reported |
 | Tempo, and a tempo automation clip | The tempo map: the curve is read every 12 ticks where it bends, and changes under 0.05 BPM are left out |
 | Time signature | Exporting a pattern, the project's own. Exporting the song, the one it opens in (the arrangement's own opening signature where it has one, else the project's), then every signature change, each as a Time Signature event on its bar line |
 | Playlist markers | Markers (the song only). A signature change is written as a Time Signature event, not as a marker |
@@ -345,8 +367,8 @@ longer have any. A channel that has notes, or is layered under one that does, st
 - A MIDI export uses only the range (full song or pattern) and its own two choices; the audio
   options do not apply to it.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. A MIDI export writes no pitch bend or controller
-  curves: only each channel's volume and pan at the start.
+  exports, not on files from other programs. Other channel and effect automation curves are not
+  written to MIDI files.
 - Controllers belong to a MIDI channel. When importing by track, only selected tracks and
   controller-only tracks contribute controller changes and pitch bends. Every project channel
   playing that MIDI channel follows those changes. Settings at or before the MIDI channel's

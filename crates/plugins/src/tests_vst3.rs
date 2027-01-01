@@ -19,11 +19,11 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPlugView, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
-    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, uint32,
+    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, tresult, uint32,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Binary, Module, byte, hex, load, remember};
+use crate::vst3::{Binary, Module, binary, byte, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -35,6 +35,25 @@ const CONTROLLER: TUID = [7; 16];
 /// listed: it is made by its id.
 const BROKEN_PARAMS: TUID = [11; 16];
 const CRASHING_CONTROLLER: TUID = [12; 16];
+/// A synth whose controller has more state than one may be, and that controller.
+const LARGE: TUID = [76; 16];
+const LARGE_CONTROLLER: TUID = [77; 16];
+/// A synth whose controller fails to give its state, and that controller.
+const FAILING: TUID = [78; 16];
+const FAILING_CONTROLLER: TUID = [79; 16];
+/// A synth whose controller has no state of its own and says so, and that controller.
+const STATELESS: TUID = [80; 16];
+const STATELESS_CONTROLLER: TUID = [81; 16];
+
+/// Writes a byte more than a state may be, and answers what the stream did.
+fn write_too_much(state: *mut IBStream) -> tresult {
+    // SAFETY: the host passes a live stream, open until the call returns; it reads the bytes in it.
+    unsafe {
+        let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
+        let mut bytes = vec![0u8; loopcraft_project::hosted::MAX_STATE + 1];
+        stream.write(bytes.as_mut_ptr().cast(), bytes.len() as int32, std::ptr::null_mut())
+    }
+}
 
 thread_local! {
     /// The process context the last block played on this thread was handed, `None` for none.
@@ -145,6 +164,9 @@ impl IComponentTrait for Stand {
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        if self.gain.get() > 100.0 {
+            return write_too_much(state);
+        }
         let mut bytes = self.gain.get().to_le_bytes();
         let mut written = 0;
         unsafe { stream.write(bytes.as_mut_ptr().cast(), 4, &mut written) };
@@ -258,6 +280,10 @@ const LEVEL: ParamID = 14;
 /// one crashes when asked how many it has.
 struct Controller {
     crash: bool,
+    /// It has more state than one may be.
+    large: bool,
+    /// What it answers when asked for its state, other than writing too much.
+    answer: tresult,
 }
 
 impl Class for Controller {
@@ -280,8 +306,8 @@ impl IEditControllerTrait for Controller {
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
         kResultOk
     }
-    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
-        kResultOk
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        if self.large { write_too_much(state) } else { self.answer }
     }
     unsafe fn getParameterCount(&self) -> int32 {
         if self.crash {
@@ -565,12 +591,19 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
-        if wanted == CONTROLLER.map(byte) || wanted == CRASHING_CONTROLLER.map(byte) {
+        if [CONTROLLER, CRASHING_CONTROLLER, LARGE_CONTROLLER, FAILING_CONTROLLER, STATELESS_CONTROLLER].iter().any(|c| wanted == c.map(byte)) {
             if iid != IEditController::IID {
                 return kResultFalse;
             }
             let crash = wanted == CRASHING_CONTROLLER.map(byte);
-            let made = ComWrapper::new(Controller { crash }).to_com_ptr::<IEditController>().map(|p| p.into_raw().cast());
+            let answer = match wanted {
+                w if w == FAILING_CONTROLLER.map(byte) => kResultFalse,
+                w if w == STATELESS_CONTROLLER.map(byte) => kNotImplemented,
+                _ => kResultOk,
+            };
+            let made = ComWrapper::new(Controller { crash, large: wanted == LARGE_CONTROLLER.map(byte), answer })
+                .to_com_ptr::<IEditController>()
+                .map(|p| p.into_raw().cast());
             unsafe { *obj = made.unwrap_or(std::ptr::null_mut()) };
             return if made.is_some() { kResultOk } else { kResultFalse };
         }
@@ -586,6 +619,9 @@ impl IPluginFactoryTrait for Factory {
         let (instrument, controller) = match wanted {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
+            w if w == LARGE.map(byte) => (true, Some(LARGE_CONTROLLER)),
+            w if w == FAILING.map(byte) => (true, Some(FAILING_CONTROLLER)),
+            w if w == STATELESS.map(byte) => (true, Some(STATELESS_CONTROLLER)),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
             _ => return kInvalidArgument,
         };
@@ -640,6 +676,26 @@ impl Drop for Closing {
     fn drop(&mut self) {
         RELEASED.lock().unwrap().push("closed");
     }
+}
+
+/// What is asked whether it may be loaded is what the system is then given.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_plugin_file_is_named_by_the_code_that_is_loaded_for_it() {
+    use loopcraft_audio::hosted::Loader as _;
+    use loopcraft_project::{Format, Hosted};
+    let dir = std::env::temp_dir().join(format!("loopcraft-module-file-{}", std::process::id()));
+    let (bundle, file) = (dir.join("maker.vst3"), dir.join("bare.vst3"));
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let code = |path: &Path, format| crate::Host.file(&Hosted { path: path.to_string_lossy().into_owned(), format, ..Hosted::default() });
+    let inside = code(&bundle, Format::Vst3);
+    assert!(inside.starts_with(bundle.join("Contents")) && binary(&bundle).is_err());
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::write(&inside, "").unwrap();
+    assert_eq!((binary(&bundle), binary(&file)), (Ok(inside), Ok(file.clone())));
+    assert_eq!((code(&file, Format::Vst3), code(&file, Format::Clap)), (file.clone(), file));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -742,6 +798,30 @@ fn an_instrument_plays_its_notes_at_their_frames_and_keeps_its_state() {
     super::tests::check_staggered_releases(&mut *synth);
     assert_eq!(synth.save(), Some(gain));
     assert!(synth.handle() >= 1 << 62);
+}
+
+/// More state than one may be, the component's or its controller's alone, is no state at all.
+#[test]
+fn a_state_too_large_is_not_saved_in_part_and_says_so() {
+    let _module = module();
+    let of = |gain: f32| [&b"LCV3\x04\0\0\0"[..], &gain.to_le_bytes()].concat();
+    for (cid, gain, fits) in [(&SYNTH, 0.25, true), (&SYNTH, 1000.0, false), (&LARGE, 0.25, false)] {
+        let mut synth = copy(cid, &of(gain));
+        assert_eq!((synth.save(), synth.too_large()), (fits.then(|| of(gain)), !fits), "gain {gain}");
+    }
+}
+
+/// A controller that fails to give its state gives no state at all, not the component's alone in
+/// place of the whole one last saved, and says it failed; one that has none of its own is no failure.
+#[test]
+fn a_state_its_controller_fails_to_give_is_not_saved_in_part() {
+    let _module = module();
+    let own = [&b"LCV3\x04\0\0\0"[..], &0.25f32.to_le_bytes()].concat();
+    let whole = [&own[..], b"theirs"].concat();
+    let mut failing = copy(&FAILING, &whole);
+    assert_eq!((failing.save(), failing.too_large(), failing.failed()), (None, false, true));
+    let mut stateless = copy(&STATELESS, &whole);
+    assert_eq!((stateless.save(), stateless.failed()), (Some(own), false));
 }
 
 #[test]

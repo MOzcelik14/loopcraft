@@ -19,13 +19,13 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
-use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
+use loopcraft_project::{Bars, Channel, Clip, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
 use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Hosts, Impulses, LeadIn, Load, Renderer, SampleBank, Struck, TempoMap, automation_at, hosted, sane_rate};
+use crate::{Hosts, Impulses, LeadIn, Load, Renderer, SampleBank, Struck, TempoMap, automation_at, automation_before, hosted, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -111,7 +111,7 @@ pub(crate) struct Live {
     moved: bool,
     /// What each controller of the project drives this block (`None`: nothing), worked out before
     /// the copy is put back; made as long as the project has controllers.
-    driven: Vec<Option<f32>>,
+    pub driven: Vec<Option<f32>>,
     /// What automation and the controllers send installed plugins this block, in the order they
     /// are read, so that the last for a parameter is what it is left at. Made with room for every
     /// curve and controller that drives one; the render hands it to the plugins ([`hosted::Sent`]).
@@ -119,6 +119,44 @@ pub(crate) struct Live {
     /// Whether the transport plays: the curves of the playlist send installed plugins nothing
     /// while it stands, wherever the playhead is (the controllers go on driving them).
     pub playing: bool,
+    /// Another copy of the channels, for a project with reversed clips: those of a voice that
+    /// plays on from an earlier tick, as automation had them there ([`channel_then`]). The render
+    /// takes it for the block.
+    pub then: Option<Project>,
+}
+
+/// Writes channel `at` of `stored` into its copy `then` as a clip that starts at song position
+/// `pos` plays it ([`crate::channel_at`]). What a controller drives (`driven`), and the pitch while
+/// its `wheel` is written, stays as it is `now`: where that was then is not known. This allocates nothing.
+pub(crate) fn channel_then(then: &mut Project, stored: &Project, (now, driven, wheel): (&[Channel], &[Option<f32>], bool), at: usize, pos: f64) {
+    let (Some(channel), Some(stored_channel)) = (then.channels.get_mut(at), stored.channels.get(at)) else { return };
+    restore_channel(channel, stored_channel);
+    automation_before(stored, pos).for_each(|(target, value)| then.apply_automation(target, value));
+    let (Some(channel), Some(now)) = (then.channels.get_mut(at), now.get(at)) else { return };
+    if wheel {
+        channel.pitch = now.pitch;
+    }
+    for ((.., target), _) in controllers(stored).zip(driven).filter(|(_, value)| value.is_some()) {
+        match *target {
+            Target::ChannelPitch { channel: id } if id == now.id => channel.pitch = now.pitch,
+            Target::ChannelParam { channel: id, param } if id == now.id => {
+                channel.plugin.set(param, now.plugin.get(param));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn restore_channel(live: &mut Channel, stored: &Channel) {
+    (live.volume, live.pan, live.pitch) = (stored.volume, stored.pan, stored.pitch);
+    live.settings.copy_numbers(&stored.settings);
+    restore_params(&mut live.plugin, &stored.plugin);
+}
+
+fn restore_params(live: &mut Plugin, stored: &Plugin) {
+    for (i, value) in live.params.iter_mut().enumerate() {
+        *value = stored.params.get(i).copied().unwrap_or_else(|| stored.get(i));
+    }
 }
 
 impl Live {
@@ -148,6 +186,7 @@ impl Live {
                 controllers: Vec::new(),
                 surface: Vec::new(),
                 arrangements: Vec::new(),
+                read_in_part: None,
                 ..*project
             };
             // A plugin from a file may hold fewer parameters than its kind has, and writing one of
@@ -165,8 +204,11 @@ impl Live {
             });
             let sent = curves.map(|curve| &curve.target).chain(controllers(project).map(|(.., target)| target));
             let sent = sent.filter(|target| project.plugin_param(target).is_some()).count();
+            let reversed = project.clips.iter().any(Clip::plays_backwards);
+            let then = (automated && reversed).then(|| Project { channels: copy.channels.clone(), ..Project::default() });
             Live {
                 project: copy,
+                then,
                 moved: false,
                 driven: Vec::with_capacity(controllers(project).count()),
                 sent: hosted::Sent::with_capacity(sent),
@@ -198,16 +240,9 @@ impl Live {
 
     /// Puts back everything automation can write ([`Project::apply_automation`]) as `stored` has it.
     fn restore(&mut self, stored: &Project) {
-        let params = |live: &mut Plugin, stored: &Plugin| {
-            for (i, value) in live.params.iter_mut().enumerate() {
-                *value = stored.params.get(i).copied().unwrap_or_else(|| stored.get(i));
-            }
-        };
         self.project.tempo = stored.tempo;
         for (live, stored) in self.project.channels.iter_mut().zip(&stored.channels) {
-            (live.volume, live.pan, live.pitch) = (stored.volume, stored.pan, stored.pitch);
-            live.settings.copy_numbers(&stored.settings);
-            params(&mut live.plugin, &stored.plugin);
+            restore_channel(live, stored);
         }
         for (live, stored) in self.project.mixer.iter_mut().zip(&stored.mixer) {
             (live.volume, live.pan) = (stored.volume, stored.pan);
@@ -216,7 +251,7 @@ impl Live {
             }
             for (live, stored) in live.effects.iter_mut().zip(&stored.effects) {
                 (live.mix, live.enabled) = (stored.mix, stored.enabled);
-                params(&mut live.plugin, &stored.plugin);
+                restore_params(&mut live.plugin, &stored.plugin);
             }
         }
     }
@@ -236,7 +271,8 @@ impl Live {
         self.driven.clear();
         for (insert, slot, _, (base, amount), _) in controllers(stored) {
             let level = fx.get(insert).and_then(|chain| chain.level(slot));
-            let live = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
+            // A controller on a bypassed chain drives nothing, as one switched off.
+            let live = self.project.mixer.get(insert).filter(|live| !live.bypass).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
             let value = level.zip(live).map(|(level, live)| live.plugin.get(base) + live.plugin.get(amount) * level).filter(|value| value.is_finite());
             if self.driven.len() < self.driven.capacity() {
                 self.driven.push(value);
@@ -569,7 +605,8 @@ impl Renderer {
             let on = |track: usize, clip: usize| self.project.clips.get(clip).is_some_and(|c| c.track == track);
             for (track, (new, old)) in lanes.iter_mut().zip(&self.perform.lanes).enumerate() {
                 let playing = old.playing.filter(|play| on(track, play.clip));
-                *new = Lane { playing, queued: old.queued.filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))) };
+                *new = Lane { playing, ..Lane::default() };
+                new.wait_for(old.waits().filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))));
             }
             std::mem::swap(&mut self.perform.lanes, lanes);
         }
@@ -663,7 +700,20 @@ pub struct Callback {
 impl Callback {
     /// Fills interleaved stereo `out` and never waits longer than `SPINS` tries. `clock` reads the host's clock in seconds
     /// (the engine has none), for the load the renderer reports.
-    pub fn fill(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], mut clock: impl FnMut() -> f64) {
+    pub fn fill(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], clock: impl FnMut() -> f64) {
+        self.fill_with_midi(renderer, out, clock, |_| true);
+    }
+
+    /// As [`Callback::fill`], and hands `midi` what the MIDI output is to send, each `at` frames
+    /// into `out` ([`Renderer::hand_midi`], which says what `midi` answers), under the same hold of the renderer: nothing is
+    /// left for anyone else to send. A block that is not rendered sends nothing.
+    pub fn fill_with_midi(
+        &mut self,
+        renderer: &Mutex<Renderer>,
+        out: &mut [f32],
+        mut clock: impl FnMut() -> f64,
+        midi: impl FnMut(&crate::midiout::Outgoing) -> bool,
+    ) {
         let started = clock();
         let mut spins = 0;
         let free = loop {
@@ -686,6 +736,7 @@ impl Callback {
                 renderer.render(out);
                 renderer.load.contended = renderer.load.contended.saturating_add(std::mem::take(&mut self.contended));
                 renderer.took(clock() - started, frames);
+                renderer.hand_midi(midi);
                 drop(renderer);
                 if std::mem::take(&mut self.missed) {
                     for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().take(FADE).enumerate() {

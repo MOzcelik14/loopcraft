@@ -101,7 +101,8 @@ the size of the app window. Drag the divider between them to resize the column.
 
 - Tiled, the keys at the right of a window's title bar **float** it, **minimise** it to its title
   bar and **close** it; double-click a title bar to **maximise** the window in the workspace, and
-  again to put it back. A floating window can be moved anywhere; the same key docks it again.
+  again to put it back. A floating window can be moved anywhere on the desktop (on Wayland it stays
+  inside the main LoopCraft window); the same key docks it again.
 - Double-click a pattern clip in the playlist, or a pattern in the list beside it, to open that
   pattern in the piano roll, or in the channel rack when the rack can show it as steps (see
   [Playlist](playlist.md#layout)).
@@ -222,6 +223,9 @@ each of [your scripts](scripts.md#your-scripts), under **Tools > Scripts**.
 2. Click the key box of a command or a script.
 3. Press the new keys. <kbd>Esc</kbd> cancels, <kbd>Delete</kbd> clears the shortcut.
 
+Select the **Add time signature change** row to show its button above the list. Activate the
+button to enter the meter at the song playhead.
+
 If another command or script had those keys, it loses them and the hint bar says which one. The
 small button beside a changed shortcut gives the command its own key back, or leaves the script
 without one; **Reset all** does that for every command and script. The defaults are in
@@ -246,7 +250,7 @@ one is. [Accessibility](../accessibility.md) lists how far that goes.
 | <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> | The next or previous control, in reading order: the menus and toolbar, the browser, then each window. A ring marks the control that has the keyboard. With nothing focused, <kbd>Tab</kbd> goes back to the control you were last on |
 | <kbd>Ctrl</kbd>+<kbd>F6</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F6</kbd> | The first control of the next or previous panel: toolbar, browser, channel rack, mixer, playlist or piano roll (the tab of the one in front, where they share a place), then every open tool window |
 | <kbd>F10</kbd> | Puts the keyboard on the menu bar; again takes it off |
-| <kbd>Alt</kbd>+a menu's first letter | Opens that menu: <kbd>Alt</kbd>+<kbd>F</kbd> is File, <kbd>Alt</kbd>+<kbd>O</kbd> Options. A command bound to the same keys wins: <kbd>Alt</kbd>+<kbd>T</kbd> adds a time marker until you rebind it, so Tools is reached with <kbd>F10</kbd> and the arrows |
+| <kbd>Alt</kbd>+a menu's first letter | Opens that menu: <kbd>Alt</kbd>+<kbd>F</kbd> is File, <kbd>Alt</kbd>+<kbd>O</kbd> Options. A command bound to the same keys wins: <kbd>Alt</kbd>+<kbd>T</kbd> adds a time marker until you rebind it, so Tools is reached with <kbd>F10</kbd> and the arrows. On macOS, <kbd>Option</kbd> and a letter opens no menu: use <kbd>F10</kbd> and the arrows |
 | Arrow keys | The nearest control in that direction, or the neighbour in a grid (below) |
 | <kbd>Space</kbd> or <kbd>Enter</kbd> | Presses the focused control. A list or a window the press opens takes the keyboard, and the key that opened it does nothing more there |
 | <kbd>Shift</kbd>+<kbd>F10</kbd> | Opens the focused control's right-click menu, with the keyboard on its first entry |
